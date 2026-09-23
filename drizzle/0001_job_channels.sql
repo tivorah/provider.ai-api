@@ -1,0 +1,1 @@
+ALTER TABLE "jobs" ADD COLUMN IF NOT EXISTS "channels" text[] DEFAULT ARRAY[]::text[] NOT NULL;
