@@ -1,8 +1,10 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  customType,
   date,
   index,
+  integer,
   jsonb,
   numeric,
   pgTable,
@@ -57,6 +59,7 @@ export const participants = pgTable("participants", {
   ...timestamps,
 }, (table) => [
   index("participants_org_status_name_idx").on(table.organisationId, table.status, table.lastName, table.firstName),
+  index("participants_org_name_idx").on(table.organisationId, table.lastName, table.firstName),
   uniqueIndex("participants_org_ndis_number_unique").on(table.organisationId, table.ndisNumber),
 ]);
 
@@ -70,7 +73,10 @@ export const participantRepresentatives = pgTable("participant_representatives",
   phone: text("phone"),
   isPrimary: boolean("is_primary").notNull().default(false),
   ...timestamps,
-}, (table) => [index("participant_representatives_org_participant_idx").on(table.organisationId, table.participantId)]);
+}, (table) => [
+  index("participant_representatives_org_participant_idx").on(table.organisationId, table.participantId),
+  uniqueIndex("participant_representatives_one_primary_idx").on(table.organisationId, table.participantId).where(sql`${table.isPrimary}`),
+]);
 
 export const participantConsents = pgTable("participant_consents", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -117,3 +123,31 @@ export const serviceAgreements = pgTable("service_agreements", {
   index("service_agreements_org_status_idx").on(table.organisationId, table.status),
 ]);
 
+
+export const participantNoteCategories = ["general", "support", "health", "incident", "family"] as const;
+export const participantNotes = pgTable("participant_notes", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  organisationId: uuid("organisation_id").notNull().references(() => organisations.id, { onDelete: "cascade" }),
+  participantId: uuid("participant_id").notNull().references(() => participants.id, { onDelete: "cascade" }),
+  authorUserId: uuid("author_user_id").references(() => users.id, { onDelete: "set null" }),
+  category: text("category").$type<(typeof participantNoteCategories)[number]>().notNull().default("general"),
+  body: text("body").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [index("participant_notes_org_participant_created_idx").on(table.organisationId, table.participantId, table.createdAt.desc())]);
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" });
+
+export const participantDocumentCategories = ["plan", "agreement", "assessment", "consent", "identity", "report", "other"] as const;
+/** `content` holds the file bytes. Every read except the download names its columns so the bytes are never loaded by accident. */
+export const participantDocuments = pgTable("participant_documents", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  organisationId: uuid("organisation_id").notNull().references(() => organisations.id, { onDelete: "cascade" }),
+  participantId: uuid("participant_id").notNull().references(() => participants.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  category: text("category").$type<(typeof participantDocumentCategories)[number]>().notNull().default("other"),
+  contentType: text("content_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  content: bytea("content").notNull(),
+  uploadedBy: uuid("uploaded_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [index("participant_documents_org_participant_created_idx").on(table.organisationId, table.participantId, table.createdAt.desc())]);

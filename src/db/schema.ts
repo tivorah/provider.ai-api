@@ -6,3 +6,7 @@ export * from "./schemas/audit.js";
 export * from "./schemas/participants.js";
 export * from "./schemas/integrations.js";
 export * from "./schemas/finance.js";
+export * from "./schemas/shifts.js";
+export * from "./schemas/better-auth.js";
+export * from "./schemas/notifications.js";
+export * from "./schemas/shift-notes.js";

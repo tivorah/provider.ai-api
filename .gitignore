@@ -1,9 +1,16 @@
-node_modules/
-dist/
+node_modules
+dist
 .env
-.env.*
-!.env.example
+.env.local
 .DS_Store
-coverage/
+coverage
 *.log
 *.tsbuildinfo
+
+# Local secrets and data
+.local-seed-password
+.aiven-seed-password
+.aiven-demo-logins.md
+ca.pem
+.local-postgres/
+.local-postgres.log

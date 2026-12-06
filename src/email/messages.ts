@@ -1,0 +1,163 @@
+/**
+ * The emails VivaWorkbench writes: one small function each, so the wording lives in one place.
+ * None of them names a participant. A worker is told when and for how long; who the shift is with is shown after they sign in.
+ */
+import { webUrl, type EmailMessage } from "./send.js";
+
+const dayTime = (timeZone: string) => new Intl.DateTimeFormat("en-AU", { timeZone, weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+const time = (timeZone: string) => new Intl.DateTimeFormat("en-AU", { timeZone, hour: "numeric", minute: "2-digit" });
+const date = (timeZone: string) => new Intl.DateTimeFormat("en-AU", { timeZone, weekday: "long", day: "numeric", month: "long" });
+const hours = (startsAt: string, endsAt: string) => { const value = Math.round(((new Date(endsAt).getTime() - new Date(startsAt).getTime()) / 3_600_000) * 10) / 10; return `${value} ${value === 1 ? "hour" : "hours"}`; };
+/** "3 hours", "45 minutes", "2 days": how long is left, in words. */
+export function timeLeft(until: string | Date, from = new Date()) {
+  const minutes = Math.max(0, Math.round((new Date(until).getTime() - from.getTime()) / 60_000));
+  if (minutes < 90) return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  if (minutes < 36 * 60) { const value = Math.round(minutes / 60); return `${value} hours`; }
+  return `${Math.round(minutes / 1440)} days`;
+}
+export const when = (iso: string, timeZone: string) => dayTime(timeZone).format(new Date(iso));
+
+export function shiftOfferEmail(input: { to: string; firstName: string; organisation: string; timeZone: string; startsAt: string; endsAt: string; expiresAt: string; replyTo?: string }): EmailMessage {
+  const start = new Date(input.startsAt);
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `Shift offer: ${dayTime(input.timeZone).format(start)} · ${input.organisation}`,
+    eyebrow: "Shift offer", heading: `${input.firstName}, a shift is yours if you want it`,
+    paragraphs: [`${input.organisation} has offered you a shift on ${date(input.timeZone).format(start)}, ${time(input.timeZone).format(start)} to ${time(input.timeZone).format(new Date(input.endsAt))} (${hours(input.startsAt, input.endsAt)}).`,
+      `Please answer by ${dayTime(input.timeZone).format(new Date(input.expiresAt))}. That is ${timeLeft(input.expiresAt)} from now. After that the shift is offered to someone else.`],
+    button: { label: "See the shift and answer", url: webUrl("/#/shifts") },
+    footnote: "Accepting puts the shift on your roster straight away. If you cannot do it, please decline so it can go to someone else sooner.",
+  };
+}
+
+export function noteSentBackEmail(input: { to: string; firstName: string; organisation: string; botName: string; replyTo?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `A shift note needs more detail · ${input.organisation}`,
+    eyebrow: `${input.botName} · note check`, heading: `${input.firstName}, one of your shift notes needs a little more`,
+    paragraphs: ["A note you wrote is too short for the next person to rely on, so it has been sent back to you.", "Open it, add what support you gave, how the person was, and anything the next worker should know, then send it again. It takes a couple of minutes."],
+    button: { label: "Open my notes", url: webUrl("/#/shifts") },
+    footnote: "You can type, or use Speak to type and talk it through.",
+  };
+}
+
+export function noteMissingEmail(input: { to: string; firstName: string; organisation: string; botName: string; timeZone: string; endedAt: string; replyTo?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `A shift note is still to be written · ${input.organisation}`,
+    eyebrow: `${input.botName} · note check`, heading: `${input.firstName}, a shift is waiting for its note`,
+    paragraphs: [`Your shift that finished on ${dayTime(input.timeZone).format(new Date(input.endedAt))} has no note yet.`, "Notes are the record of the support that was given, and they are needed before the shift can be invoiced. Please write it today."],
+    button: { label: "Write the note", url: webUrl("/#/shifts") },
+  };
+}
+
+export function invoiceReminderEmail(input: { to: string; organisation: string; reference: string; amount: string; dueDate: string; daysOverdue: number; paymentDetails?: string; replyTo?: string; payerName?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo, external: true,
+    subject: `Payment reminder: invoice ${input.reference} from ${input.organisation}`,
+    eyebrow: "Payment reminder", heading: `Invoice ${input.reference} is overdue`,
+    paragraphs: [`${input.payerName ? `Hello ${input.payerName}. ` : ""}This is a friendly reminder that invoice ${input.reference} from ${input.organisation}, for ${input.amount}, was due on ${input.dueDate} and is now ${input.daysOverdue} ${input.daysOverdue === 1 ? "day" : "days"} overdue.`,
+      ...(input.paymentDetails?.trim() ? [`How to pay: ${input.paymentDetails.trim().replace(/\s*\n\s*/g, " · ")}`] : []),
+      "If you have already paid, thank you: please ignore this email."],
+    footnote: input.replyTo ? `Questions about this invoice? Reply to this email and it will reach ${input.organisation}.` : `Questions about this invoice? Please contact ${input.organisation}.`,
+  };
+}
+
+export function botRunEmail(input: { to: string[]; organisation: string; botName: string; role: string; needs: number; acted: boolean; summary: string; points: NonNullable<EmailMessage["points"]>; more: number; headline?: string }): EmailMessage {
+  const heading = input.headline ?? (input.needs ? `${input.botName} needs you` : input.acted ? `${input.botName} got some work done` : `${input.botName} finished its check`);
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `${input.botName}: ${input.headline ? input.headline.replace(`${input.botName} `, "") : input.needs ? `${input.needs} ${input.needs === 1 ? "thing needs" : "things need"} you` : input.acted ? "work done" : "nothing to do"} · ${input.organisation}`,
+    eyebrow: `${input.botName} · ${input.role}`, heading,
+    paragraphs: [input.summary, ...(input.more > 0 ? [`${input.more} more ${input.more === 1 ? "item is" : "items are"} waiting in the workspace.`] : [])],
+    points: input.points,
+    button: { label: input.needs ? "See what needs you" : "Open Bots", url: webUrl("/#/bots") },
+    footnote: `You get these because you own ${input.organisation}. Change how often, or switch them off, in the bot's settings.`,
+  };
+}
+
+/** A worker's shift note says an incident happened, but there is no incident report yet. */
+export function incidentNotReportedEmail(input: { to: string; firstName: string; organisation: string; botName: string; replyTo?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `Please report the incident from your shift · ${input.organisation}`,
+    eyebrow: `${input.botName} · note check`, heading: `${input.firstName}, your shift note mentions an incident`,
+    paragraphs: ["One of your shift notes says an incident happened, but there is no incident report for it yet.", "Please report it now: it takes a few minutes and gives you an incident number. Then add that number to your note. If someone else already reported it, ask them for the number."],
+    button: { label: "Report the incident", url: webUrl("/#/incidents") },
+    footnote: "If anyone is still at risk, call your supervisor now. In an emergency, call 000.",
+  };
+}
+
+/**
+ * A new incident report, to the people who review them. It says what kind of incident and how serious, never who it
+ * involved or what happened: those are read after signing in.
+ */
+export function incidentReportedEmail(input: { to: string[]; organisation: string; number: string; kind: string; severity: string; reporter: string; occurredAt: string; timeZone: string; commission?: { what: string; dueAt: string }; id: string }): EmailMessage {
+  const urgent = Boolean(input.commission);
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `${urgent ? "Possibly reportable incident" : "New incident report"} ${input.number} · ${input.organisation}`,
+    eyebrow: "Incident report", heading: urgent ? `${input.number} may need to go to the NDIS Commission` : `${input.number} was just reported`,
+    paragraphs: [
+      `${input.reporter} reported an incident (${input.kind.toLowerCase()}, ${input.severity.toLowerCase()} severity) that happened ${dayTime(input.timeZone).format(new Date(input.occurredAt))}.`,
+      ...(input.commission ? [`They think it could be ${input.commission.what.toLowerCase()}. If it is reportable, the NDIS Commission must be told by ${dayTime(input.timeZone).format(new Date(input.commission.dueAt))}, which is ${timeLeft(input.commission.dueAt)} from now.`] : []),
+      "Open the report to read what happened, decide what happens next and record each step.",
+    ],
+    button: { label: `Open ${input.number}`, url: webUrl(`/#/incidents?id=${input.id}`) },
+    footnote: `You get these because you look after incidents at ${input.organisation}. Details stay in VivaWorkbench and are not sent by email.`,
+  };
+}
+
+/**
+ * A business gives a worker the shift app. The code is the only way in for someone without a sign-in, so it is in the
+ * email; it works once and only for 7 days, and the business can replace it at any time.
+ */
+export function appAccessEmail(input: { to: string; firstName: string; organisation: string; code: string; expiresAt: string; timeZone: string; replyTo?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `Your access code for ${input.organisation} on VivaWorkbench`,
+    eyebrow: "Shift app access", heading: `${input.firstName}, you're set up to see your shifts`,
+    paragraphs: [
+      `${input.organisation} uses VivaWorkbench for rosters, shift notes, timesheets and payslips. Your access code is:`,
+      input.code,
+      "Open the VivaWorkbench shift app (or the web link below) and choose “I have an access code”. Enter the code, then choose a password. If you already use VivaWorkbench for another business, sign in as usual and add this business with the code: one sign-in works for all of them.",
+      `The code works once, until ${new Intl.DateTimeFormat("en-AU", { timeZone: input.timeZone, weekday: "long", day: "numeric", month: "long" }).format(new Date(input.expiresAt))}.`,
+    ],
+    button: { label: "Set up on the web", url: webUrl("/#/join") },
+    footnote: `Keep the code to yourself: it opens your shifts. Didn't expect this email? Let ${input.organisation} know and they will cancel the code.`,
+  };
+}
+
+/** A worker's travel or expense claim was not approved. Says which day and what, never who the shift was with. */
+export function claimRejectedEmail(input: { to: string; firstName: string; organisation: string; claims: Array<{ what: string; day: string; reason: string }>; replyTo?: string }): EmailMessage {
+  const one = input.claims.length === 1;
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `${one ? "A claim" : `${input.claims.length} claims`} not approved · ${input.organisation}`,
+    eyebrow: "Travel and expenses", heading: `${input.firstName}, ${one ? "a claim you made was" : "some claims you made were"} not approved`,
+    paragraphs: [`${one ? "This claim has" : "These claims have"} not been approved, so ${one ? "it won't be" : "they won't be"} paid back. The reason is beside each one.`, "If something is wrong, reply to this email or talk to your coordinator."],
+    points: input.claims.map((claim) => ({ text: `${claim.day}: ${claim.what}. ${claim.reason}`, tone: "warning" as const })),
+    button: { label: "Open my pay", url: webUrl("/#/shifts?view=pay") },
+  };
+}
+
+/**
+ * A new enquiry, or a lead wrote back. Only how it arrived, how good a fit it looks and how fast to answer: who it is
+ * and what they need are shown after signing in.
+ */
+export function leadAlertEmail(input: { to: string[]; organisation: string; kind: "new" | "reply"; channel: string; temperature: "hot" | "warm" | "cold"; score: number; respondBy?: string; timeZone: string; hasDraft: boolean; leadId: string }): EmailMessage {
+  const fit = { hot: "a strong fit", warm: "a possible fit", cold: "an uncertain fit" }[input.temperature];
+  const heading = input.kind === "reply" ? "A lead wrote back" : input.temperature === "hot" ? "New enquiry: a strong fit" : "New enquiry";
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `${heading} · ${input.organisation}`,
+    eyebrow: "Leads", heading,
+    paragraphs: [
+      input.kind === "reply" ? `Someone you are talking to answered by ${input.channel}.` : `An enquiry came in from ${input.channel}. It scored ${input.score} out of 100, ${fit}.`,
+      input.hasDraft ? "A reply has been drafted for you. Nothing is sent until you approve it." : "",
+      input.respondBy ? `Aim to answer by ${when(input.respondBy, input.timeZone)}. The first provider to call usually wins.` : "",
+    ].filter(Boolean),
+    button: { label: input.hasDraft ? "Review the reply" : "Open the lead", url: webUrl(`/#/leads?id=${input.leadId}`) },
+    footnote: `You get these because you look after leads at ${input.organisation}.`,
+  };
+}
