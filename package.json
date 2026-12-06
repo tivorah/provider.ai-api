@@ -22,7 +22,7 @@
     "db:seed:fill": "node --env-file-if-exists=.env --import tsx src/db/seed-fill.ts",
     "db:seed:all": "node --env-file-if-exists=.env --import tsx src/db/seed-all.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test dist/app.test.js dist/bots/bots.test.js dist/incidents/incidents.test.js dist/app-access/app-access.test.js dist/claims/claims.test.js dist/roster/roster.test.js dist/homes/homes.test.js dist/leads/leads.test.js dist/ai-usage/ai-usage.test.js",
+    "test": "tsc -p tsconfig.json && node --test dist/app.test.js dist/bots/bots.test.js dist/incidents/incidents.test.js dist/app-access/app-access.test.js dist/claims/claims.test.js dist/roster/roster.test.js dist/homes/homes.test.js dist/leads/leads.test.js dist/ai-usage/ai-usage.test.js dist/dashboard/planner.test.js",
     "db:seed:leads": "node --env-file-if-exists=.env --import tsx src/db/seed-leads.ts"
   },
   "dependencies": {

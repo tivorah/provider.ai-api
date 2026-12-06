@@ -9,6 +9,8 @@ import { leadsFor } from "../leads/shared.js";
 import { incidentsFor } from "../incidents/shared.js";
 import { rosterFor } from "../roster/shared.js";
 import { usageFor } from "../ai-usage/shared.js";
+import { plannerStoreFor, type PlannerFact } from "../dashboard/planner.js";
+import { requestTimeZone } from "../http/time-zone.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -40,7 +42,7 @@ export interface LeadFact { drafts: number; draftsAt?: string; fresh: number; fr
 /** This month's AI credits, for people who can see them: the share used and whether any bought credits remain. */
 export interface AiCreditFact { month: string; percent: number; usedUp: boolean; usingTopUps: boolean; hardStop: boolean; resetsAt: string; resetsOn: string }
 export interface AvailabilityFact { shiftId: string; workerName: string; startsAt: string; reason: string }
-export interface NotificationFacts { role: Role; permissions?: PermissionMap; shifts: Shift[]; workforce?: WorkforceSummary; finance?: FinanceSummary; notesAwaitingReview?: NoteQueueFact; notesReturnedToMe?: NoteQueueFact; offers?: OfferFact[]; bots?: BotFact[]; incidents?: IncidentFact; availability?: AvailabilityFact[]; homes?: HomeFact; leads?: LeadFact; aiCredits?: AiCreditFact; }
+export interface NotificationFacts { role: Role; permissions?: PermissionMap; shifts: Shift[]; workforce?: WorkforceSummary; finance?: FinanceSummary; notesAwaitingReview?: NoteQueueFact; notesReturnedToMe?: NoteQueueFact; offers?: OfferFact[]; bots?: BotFact[]; incidents?: IncidentFact; availability?: AvailabilityFact[]; homes?: HomeFact; leads?: LeadFact; aiCredits?: AiCreditFact; planner?: PlannerFact; }
 
 /**
  * Derives notifications from facts the caller's role may see. Pure: no I/O, so the
@@ -113,6 +115,20 @@ export function buildNotifications(facts: NotificationFacts, now = new Date()): 
       title: unavailable.length === 1 ? `${unavailable[0].workerName} has a shift but is unavailable` : `${plural(unavailable.length, "shift")} with someone who is unavailable`,
       detail: unavailable.length === 1 ? unavailable[0].reason : `${names(people)}: away or outside their hours`, page: "roster", at: unavailable[0].startsAt });
   }
+  const planner = facts.planner;
+  if (planner) {
+    const given = [...planner.given].sort((a, b) => b.at.localeCompare(a.at));
+    if (given[0]) items.push({ id: `tasks-given:${given.map((task) => task.id.slice(0, 8)).sort().join(",").slice(0, 120)}`, kind: "tasks", severity: "info",
+      title: given.length === 1 ? `${given[0].by || "A manager"} gave you a task` : `You have ${given.length} new tasks`,
+      detail: given.length === 1 ? given[0].title : names(given.map((task) => task.title)), page: "dashboard", at: given[0].at });
+    if (planner.overdue || planner.dueToday) items.push({ id: `tasks-due:${planner.day}:${planner.overdue}:${planner.dueToday}`, kind: "tasks", severity: planner.overdue ? "warning" : "info",
+      title: planner.overdue ? `${plural(planner.overdue, "task")} ${planner.overdue === 1 ? "is" : "are"} overdue` : `${plural(planner.dueToday, "task")} due today`,
+      detail: planner.overdue && planner.dueToday ? `And ${planner.dueToday} more due today. Tick them off on the dashboard` : "Tick them off on the dashboard when they’re done", page: "dashboard", at: now.toISOString() });
+    const visits = [...planner.appointments].sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+    if (visits[0]) items.push({ id: `appointments-today:${planner.day}:${visits.map((item) => item.id.slice(0, 8)).join(",").slice(0, 120)}`, kind: "tasks", severity: "info",
+      title: visits.length === 1 ? "You have an appointment today" : `You have ${visits.length} appointments today`,
+      detail: names(visits.map((item) => item.title)), page: "dashboard", at: visits[0].startsAt });
+  }
   const leads = facts.leads;
   if (leads) {
     if (leads.drafts) items.push({ id: `lead-drafts:${leads.drafts}:${leads.draftsAt}`, kind: "leads", severity: "warning", title: leads.drafts === 1 ? "A reply to a lead is waiting for your approval" : `${leads.drafts} replies to leads are waiting for your approval`, detail: "Nothing is sent until you approve it", page: "leads", at: leads.draftsAt ?? now.toISOString() });
@@ -173,6 +189,7 @@ export function buildNotifications(facts: NotificationFacts, now = new Date()): 
 const readSchema = z.object({ ids: z.array(z.string().min(1).max(160).regex(/^[A-Za-z0-9:._-]+$/)).min(1).max(50) }).strict();
 
 export const notificationRoutes: FastifyPluginAsync = async (app) => {
+  const plannerStore = plannerStoreFor(app);
   app.addHook("preHandler", app.requireAuth);
 
   /**
@@ -244,17 +261,27 @@ export const notificationRoutes: FastifyPluginAsync = async (app) => {
         return { month: brief.month.key, percent: brief.percent, usedUp: brief.status === "used_up", usingTopUps: brief.planLeft <= 0 && brief.topUpsLeft > 0, hardStop: brief.hardStop, resetsAt: brief.month.resetsAt, resetsOn: brief.month.resetsOn };
       } catch { return undefined; }
     };
-    const [shifts, workforce, finance, readKeys, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits] = await Promise.all([
+    // Tasks given to this person and their appointments today, by their own calendar day (`?tz=`).
+    const plannerAlerts = async (): Promise<PlannerFact | undefined> => {
+      try {
+        if (!(await plannerStore.ready())) return undefined;
+        const dayKey = new Intl.DateTimeFormat("en-CA", { timeZone: requestTimeZone(request.query), year: "numeric", month: "2-digit", day: "2-digit" });
+        const today = dayKey.format(now);
+        const fact = await plannerStore.facts(organisationId, principal.id, { today, from: new Date(now.getTime() - DAY_MS), to: new Date(now.getTime() + DAY_MS) });
+        return { ...fact, appointments: fact.appointments.filter((item) => dayKey.format(new Date(item.startsAt)) === today) };
+      } catch (error) { if (isMissingRelation(error)) return undefined; throw error; }
+    };
+    const [shifts, workforce, finance, readKeys, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits, planner] = await Promise.all([
       can(principal, "roster", "read") ? app.repository.listShifts(organisationId, { from: new Date(now.getTime() - 2 * DAY_MS), to: new Date(now.getTime() + (worker ? 1 : 14) * DAY_MS), workerEmail: worker ? principal.email : undefined }) : Promise.resolve([] as Shift[]),
       can(principal, "workforce", "read") ? app.repository.getWorkforceSummary(organisationId) : Promise.resolve(undefined),
       can(principal, "finance", "read") ? app.repository.getFinanceSummary(organisationId) : Promise.resolve(undefined),
       app.repository.getNotificationReads(organisationId, principal.id),
       can(principal, "shift_notes", "review") ? noteQueue({ status: "submitted" }) : Promise.resolve(undefined),
       can(principal, "roster", "perform") ? noteQueue({ status: "returned", authorUserId: principal.id }) : Promise.resolve(undefined),
-      myOffers(), botAlerts(), incidentAlerts(), availabilityAlerts(), homeAlerts(), leadAlerts(), creditAlerts(),
+      myOffers(), botAlerts(), incidentAlerts(), availabilityAlerts(), homeAlerts(), leadAlerts(), creditAlerts(), plannerAlerts(),
     ]);
     const read = new Set(readKeys);
-    const items: AppNotification[] = buildNotifications({ role: principal.role, permissions: principal.permissions, shifts, workforce, finance, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits }, now).map((item) => ({ ...item, read: read.has(item.id) }));
+    const items: AppNotification[] = buildNotifications({ role: principal.role, permissions: principal.permissions, shifts, workforce, finance, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits, planner }, now).map((item) => ({ ...item, read: read.has(item.id) }));
     return { data: { items, unread: items.filter((item) => !item.read).length } };
   });
 
