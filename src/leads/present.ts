@@ -1,0 +1,19 @@
+/** How lead sources are shown to the browser: their addresses, never their secrets. */
+import type { LeadSource } from "./store.js";
+
+/** Where outside services reach the API, for the addresses shown on the Sources screen. */
+export const apiOrigin = () => (process.env.PUBLIC_API_URL || process.env.BETTER_AUTH_URL || "http://localhost:4000").trim().replace(/\/$/, "");
+/** Where the browser goes back to after signing in somewhere else: the first configured web origin, never a value from the request. */
+export const webOrigin = () => (process.env.WEB_APP_URL || (process.env.WEB_ORIGINS ?? process.env.WEB_ORIGIN ?? "http://localhost:5173").split(",")[0] || "http://localhost:5173").trim().replace(/\/$/, "");
+
+export function publicSource(source: LeadSource) {
+  const base = `${apiOrigin()}/v1/public/leads/${source.token}`;
+  const { pageToken, googleKey, ...settings } = source.settings as Record<string, unknown>;
+  return {
+    ...source, token: undefined, settings: { ...settings, hasPageToken: Boolean(pageToken) },
+    urls: source.kind === "mailbox" ? undefined
+      : source.kind === "google_ads" ? { webhook: `${base}/google`, key: googleKey as string }
+      : source.kind === "meta" ? { webhook: `${apiOrigin()}/v1/public/leads/meta` }
+      : { form: `${base}/form`, submit: base },
+  };
+}

@@ -23,16 +23,23 @@ export function decryptSecret(value: string) {
   return Buffer.concat([decipher.update(Buffer.from(payload, "base64url")), decipher.final()]).toString("utf8");
 }
 
+/** OAuth state is only as trustworthy as its signing key: refuse to sign or verify with a missing or short secret instead of falling back to an empty one. */
+function stateKey() {
+  const secret = process.env.AUTH_SECRET;
+  if (!secret || secret.length < 32) throw new Error("AUTH_SECRET_NOT_CONFIGURED");
+  return secret;
+}
+
 export function signOAuthState(payload: Record<string, string>) {
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const signature = createHmac("sha256", process.env.AUTH_SECRET ?? "").update(encoded).digest("base64url");
+  const signature = createHmac("sha256", stateKey()).update(encoded).digest("base64url");
   return `${encoded}.${signature}`;
 }
 
 export function verifyOAuthState(state: string) {
   const [encoded, signature] = state.split(".");
   if (!encoded || !signature) throw new Error("OAUTH_STATE_INVALID");
-  const expected = createHmac("sha256", process.env.AUTH_SECRET ?? "").update(encoded).digest();
+  const expected = createHmac("sha256", stateKey()).update(encoded).digest();
   const supplied = Buffer.from(signature, "base64url");
   if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) throw new Error("OAUTH_STATE_INVALID");
   return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as Record<string, string>;

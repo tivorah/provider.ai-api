@@ -1,13 +1,13 @@
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import postgres from "postgres";
+import { createDatabaseClient } from "./connection.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("DATABASE_URL is required");
 
 const migrationsDirectory = fileURLToPath(new URL("../../drizzle", import.meta.url));
-const sql = postgres(databaseUrl, { max: 1, prepare: false });
+const sql = createDatabaseClient(databaseUrl, 1);
 
 try {
   await sql`create table if not exists provider_ai_migrations (name text primary key, applied_at timestamptz not null default now())`;
