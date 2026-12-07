@@ -968,14 +968,16 @@ test("public careers page lists only advertised open roles and takes application
     const cookie = { cookie: cookieFrom(owner) };
     const slug = owner.json().data.organisation.slug;
     const role = { title: "Disability Support Worker", location: "Parramatta, NSW", employmentType: "casual", description: "Support participants in the community." };
-    const open = await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, status: "open", channels: ["SEEK", "Provider careers page"] } });
-    await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, title: "Draft role", status: "draft", channels: ["Provider careers page"] } });
+    const open = await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, status: "open", channels: ["SEEK", "Careers page"] } });
+    await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, title: "Draft role", status: "draft", channels: ["Careers page"] } });
     await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, title: "SEEK only role", status: "open", channels: ["SEEK"] } });
+    // A role saved before the label was renamed still counts as on the careers page.
+    await app.inject({ method: "POST", url: "/v1/jobs", headers: cookie, payload: { ...role, title: "Team Leader", status: "open", channels: ["Provider careers page"] } });
     const jobId = open.json().data.id;
 
     const page = await app.inject({ method: "GET", url: `/v1/public/careers/${slug}` });
     assert.equal(page.statusCode, 200);
-    assert.deepEqual(page.json().data.jobs.map((job: { title: string }) => job.title), ["Disability Support Worker"]);
+    assert.deepEqual(page.json().data.jobs.map((job: { title: string }) => job.title).sort(), ["Disability Support Worker", "Team Leader"]);
     assert.deepEqual(Object.keys(page.json().data.organisation).sort(), ["name", "slug"]);
     assert.equal((await app.inject({ method: "GET", url: "/v1/public/careers/no-such-provider" })).statusCode, 404);
 

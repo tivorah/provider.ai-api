@@ -22,7 +22,9 @@ if (!local && process.env.SEED_TARGET !== `${target.hostname}${target.pathname}`
 const slug = process.env.SEED_ORGANISATION_SLUG;
 if (!slug) throw new Error("SEED_ORGANISATION_SLUG is required");
 
-const PUBLIC_CHANNELS = ["Provider careers page", "VivaWorkbench job board"];
+const PUBLIC_CHANNELS = ["Careers page", "VivaWorkbench job board"];
+/** Channel names a role may carry from before the rename, counted as the current one. */
+const FORMER_NAMES: Record<string, string> = { "provider careers page": "careers page" };
 const requirements = "What you’ll bring\n• A current NDIS Worker Screening Check (or willingness to obtain one)\n• First aid and CPR certificates\n• A driver’s licence and a reliable, insured vehicle\n• The right to work in Australia";
 
 /** title, location, employment type, days since posted, description */
@@ -94,7 +96,7 @@ try {
       const [existing] = await tx`select id, channels from jobs where organisation_id=${organisation.id} and lower(title)=lower(${title}) and status='open' order by created_at limit 1`;
       if (existing) {
         const current = (existing.channels as string[]).map((channel) => channel.toLowerCase());
-        const missing = PUBLIC_CHANNELS.filter((channel) => !current.includes(channel.toLowerCase()));
+        const missing = PUBLIC_CHANNELS.filter((channel) => !current.map((name: string) => FORMER_NAMES[name] ?? name).includes(channel.toLowerCase()));
         if (missing.length) { await tx`update jobs set channels = channels || ${missing}::text[], updated_at=now() where id=${existing.id}`; listed += 1; }
         continue;
       }

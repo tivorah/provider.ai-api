@@ -11,10 +11,11 @@ import { screeningStoreFor } from "../recruitment/screening-store.js";
 
 /**
  * Public careers pages: no sign-in. Only open roles that are advertised on the
- * "Provider careers page" channel are exposed, with nothing but the role itself
+ * business's "Careers page" channel are exposed, with nothing but the role itself
  * and the organisation's name. Applications land in the recruitment pipeline.
  */
-const CAREERS_CHANNEL = "provider careers page";
+/** The business's own careers page. Roles saved before the rename carry "Provider careers page", so both count. */
+const CAREERS_CHANNELS = ["careers page", "provider careers page"];
 /** The shared board where every business can list roles; a business opts a role in by ticking this channel. Roles saved under the platform's earlier names (Provider.ai, then SupraCare) carry those channel names, so all three count. */
 const BOARD_CHANNELS = ["vivaworkbench job board", "supracare job board", "provider.ai job board"];
 const slug = z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9-]{1,62}$/);
@@ -35,9 +36,9 @@ const application = z.object({
 
 // A role with no channels recorded predates channel selection and is treated as advertised everywhere.
 const advertisedOn = (job: Job, ...names: string[]) => job.status === "open" && (!job.channels?.length || job.channels.some((channel) => names.includes(channel.trim().toLowerCase())));
-const onCareersPage = (job: Job) => advertisedOn(job, CAREERS_CHANNEL);
+const onCareersPage = (job: Job) => advertisedOn(job, ...CAREERS_CHANNELS);
 // A candidate may apply from the organisation's own page or from the shared board.
-const acceptsApplications = (job: Job) => advertisedOn(job, CAREERS_CHANNEL, ...BOARD_CHANNELS);
+const acceptsApplications = (job: Job) => advertisedOn(job, ...CAREERS_CHANNELS, ...BOARD_CHANNELS);
 /** What an applicant sees of a question: never which answer is required or what it is checked against. */
 const publicQuestion = (question: ScreeningQuestion) => ({ id: question.id, prompt: question.prompt, kind: question.kind, required: question.required });
 const publicJob = (job: Job, apply: ApplySettings = defaultApplySettings, questions: ScreeningQuestion[] = []) => ({ id: job.id, title: job.title, location: job.location, employmentType: job.employmentType, description: job.description, postedAt: job.createdAt, apply, questions: questions.map(publicQuestion) });

@@ -192,7 +192,7 @@ try {
     const jobIds: string[] = [];
     for (const [title, location, type, description] of jobRows) {
       const [job] = await tx`insert into jobs (organisation_id, title, location, employment_type, description, status, channels, created_by)
-        values (${organisation.id}, ${title}, ${location}, ${type}, ${description}, 'open', ARRAY['SEEK','Provider careers page','VivaWorkbench job board']::text[], ${owner.user_id}) returning id`;
+        values (${organisation.id}, ${title}, ${location}, ${type}, ${description}, 'open', ARRAY['SEEK','Careers page','VivaWorkbench job board']::text[], ${owner.user_id}) returning id`;
       jobIds.push(job!.id);
     }
     const candidateRows: Array<[string, string, string, number, string, string]> = [
