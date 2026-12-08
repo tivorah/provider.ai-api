@@ -9,6 +9,8 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createDatabaseClient } from "./db/connection.js";
 import { looksLikePlaceholder } from "./ai/assistant.js";
 import { aiClient, bedrockModel, onBedrock } from "./ai-usage/meter.js";
+import { SESv2Client, GetAccountCommand, GetEmailIdentityCommand } from "@aws-sdk/client-sesv2";
+import { onSes } from "./email/send.js";
 
 type Result = { name: string; state: "ok" | "off" | "fail"; detail: string };
 const results: Result[] = [];
@@ -96,6 +98,25 @@ function xero() {
   } catch { report("Xero", "fail", "XERO_REDIRECT_URI is not a valid URL"); }
 }
 
+/** Email: confirms the sending domain is verified, without sending anything. */
+async function email() {
+  const from = process.env.EMAIL_FROM?.trim() ?? "";
+  const address = /<([^>]+)>/.exec(from)?.[1] ?? from;
+  if (!address) return report("Email", "off", "EMAIL_FROM is not set, so nothing is emailed (optional)");
+  const domain = address.split("@")[1] ?? "";
+  if (!onSes()) return report("Email", process.env.RESEND_API_KEY?.trim() ? "ok" : "fail", process.env.RESEND_API_KEY?.trim() ? `Resend, sending as ${address}` : "EMAIL_FROM is set but RESEND_API_KEY is not (or set EMAIL_PROVIDER=ses)");
+  const region = process.env.SES_REGION || process.env.AWS_REGION || "ap-southeast-2";
+  try {
+    const client = new SESv2Client({ region, maxAttempts: 2 });
+    const [identity, account] = await Promise.all([client.send(new GetEmailIdentityCommand({ EmailIdentity: domain })), client.send(new GetAccountCommand({}))]);
+    if (!identity.VerifiedForSendingStatus) return report("Email", "fail", `Amazon SES (${region}): ${domain} is not verified yet — check its DNS records`);
+    if (!account.SendingEnabled) return report("Email", "fail", `Amazon SES (${region}): sending is paused for this AWS account`);
+    report("Email", "ok", `Amazon SES (${region}), sending as ${address}${account.ProductionAccessEnabled ? "" : " — still in the SES sandbox, so only verified addresses receive mail"}`);
+  } catch (error) {
+    report("Email", "fail", `could not ask Amazon SES (${region}) — ${error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 160) : "unknown error"}`);
+  }
+}
+
 function session() {
   const secret = process.env.AUTH_SECRET ?? "";
   if (secret.length < 32 || looksLikePlaceholder(secret)) return report("Sign-in", "fail", "AUTH_SECRET must be a random value of at least 32 characters");
@@ -103,11 +124,11 @@ function session() {
   report("Sign-in", origins.length ? "ok" : "fail", origins.length ? `secret set; web app allowed from ${origins.join(", ")}` : "WEB_ORIGINS is not set, so the web app cannot call this API");
 }
 
-await Promise.all([database(), assistant(), cache()]);
+await Promise.all([database(), assistant(), cache(), email()]);
 xero();
 session();
 const mark = { ok: "✔", off: "–", fail: "✘" } as const;
-for (const name of ["Database", "Sign-in", "Sage assistant", "Cache (Redis)", "Xero"]) {
+for (const name of ["Database", "Sign-in", "Sage assistant", "Email", "Cache (Redis)", "Xero"]) {
   const result = results.find((item) => item.name === name)!;
   console.log(`${mark[result.state]} ${result.name.padEnd(15)} ${result.detail}`);
 }

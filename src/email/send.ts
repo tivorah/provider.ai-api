@@ -1,21 +1,48 @@
 /**
  * Email that VivaWorkbench sends itself: alerts from bots, shift offers, reminders.
  *
- * It goes out through Resend (set RESEND_API_KEY and EMAIL_FROM; the sending address must be on a domain verified
- * in Resend). Until those are set nothing is sent and callers are told so, so the screens can say "email is not
- * set up" instead of pretending.
+ * It goes out through Amazon SES when EMAIL_PROVIDER=ses (production: the server's AWS role signs the request, so no
+ * key is stored; AWS_REGION picks the SES region), otherwise through Resend (RESEND_API_KEY). Either way EMAIL_FROM
+ * must be an address on a domain verified with that service. Until it is all set nothing is sent and callers are
+ * told so, so the screens can say "email is not set up" instead of pretending.
  *
  * Emails are kept free of participant names and notes: an inbox is not a safe place for care records. They say
  * what happened in outline and link back into the workspace, where the person signs in to see the detail.
  */
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
+
 const env = (name: string) => process.env[name]?.trim() ?? "";
-export const emailConfigured = () => Boolean(env("RESEND_API_KEY") && env("EMAIL_FROM"));
+/** True when email goes through Amazon SES rather than Resend. */
+export const onSes = () => env("EMAIL_PROVIDER").toLowerCase() === "ses";
+export const emailConfigured = () => Boolean(env("EMAIL_FROM") && (onSes() || env("RESEND_API_KEY")));
 /** The web address people are sent back to. */
 export const webUrl = (path = "") => `${(env("WEB_APP_URL") || (process.env.WEB_ORIGINS ?? "http://localhost:5173").split(",")[0] || "http://localhost:5173").trim().replace(/\/$/, "")}${path}`;
 const resendUrl = () => `${(env("RESEND_API_URL") || "https://api.resend.com").replace(/\/$/, "")}/emails`;
 
+interface Outgoing { from: string; to: string[]; subject: string; text: string; html: string; reply_to?: string }
+
+let ses: SESv2Client | undefined;
+/** Hand one message to SES. The SDK retries throttling itself; a failure throws with the error's name only. */
+async function deliverSes(body: Outgoing) {
+  ses ??= new SESv2Client({ region: env("SES_REGION") || env("AWS_REGION") || "ap-southeast-2", maxAttempts: 3 });
+  try {
+    await ses.send(new SendEmailCommand({
+      FromEmailAddress: body.from,
+      Destination: { ToAddresses: body.to },
+      ...(body.reply_to ? { ReplyToAddresses: [body.reply_to] } : {}),
+      Content: { Simple: { Subject: { Data: body.subject, Charset: "UTF-8" }, Body: { Text: { Data: body.text, Charset: "UTF-8" }, Html: { Data: body.html, Charset: "UTF-8" } } } },
+    }), { abortSignal: AbortSignal.timeout(20_000) });
+  } catch (error) {
+    // SES's error name ("MessageRejected", "AccessDeniedException"…) helps whoever runs the service; it never contains the message.
+    throw new Error(`SES refused the email (${(error instanceof Error ? error.name : "unknown").slice(0, 60)})`);
+  }
+}
+
+/** Hand one message to the configured service. */
+const deliver = (body: Outgoing) => (onSes() ? deliverSes(body) : deliverResend(body));
+
 /** Hand one message to Resend. Busy (429) is waited out once; anything else that is not a success throws with the status only. */
-async function deliver(body: Record<string, unknown>) {
+async function deliverResend(body: Outgoing) {
   for (let attempt = 0; ; attempt += 1) {
     const response = await fetch(resendUrl(), { method: "POST", headers: { authorization: `Bearer ${env("RESEND_API_KEY")}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
     if (response.ok) return;

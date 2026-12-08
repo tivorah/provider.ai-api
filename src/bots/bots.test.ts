@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { botRunEmail, invoiceReminderEmail, shiftOfferEmail, timeLeft } from "../email/messages.js";
-import { renderEmail, sendEmail } from "../email/send.js";
+import { SESv2Client } from "@aws-sdk/client-sesv2";
+import { emailConfigured, renderEmail, sendEmail } from "../email/send.js";
 import { buildNotifications } from "../routes/notifications.js";
 import { sendBackComment, THIN_NOTE_WORDS, wordCount } from "./run.js";
 import { botEventKeys, eventsFor, isPersona, nextRun } from "./store.js";
@@ -74,6 +75,39 @@ test("email: whatever goes into a message is escaped, and a subject cannot smugg
   } finally {
     globalThis.fetch = realFetch;
     for (const [name, value] of [["RESEND_API_KEY", before.key], ["EMAIL_FROM", before.from], ["RESEND_API_URL", before.url]] as const) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
+});
+
+test("email: with EMAIL_PROVIDER=ses each person gets their own SES message, no Resend key needed", async () => {
+  const before = { provider: process.env.EMAIL_PROVIDER, key: process.env.RESEND_API_KEY, from: process.env.EMAIL_FROM };
+  const realSend = SESv2Client.prototype.send;
+  const sent: Array<Record<string, any>> = [];
+  try {
+    delete process.env.RESEND_API_KEY; process.env.EMAIL_FROM = "VivaWorkbench <notifications@mail.example.com>";
+    assert.equal(emailConfigured(), false);
+    process.env.EMAIL_PROVIDER = "ses";
+    assert.equal(emailConfigured(), true);
+    SESv2Client.prototype.send = (async (command: { input: Record<string, any> }) => {
+      sent.push(command.input);
+      if (sent.length === 2) throw Object.assign(new Error("Email address is not verified."), { name: "MessageRejected" });
+      return { MessageId: String(sent.length) };
+    }) as unknown as typeof realSend;
+    const errors: string[] = [];
+    const outcome = await sendEmail({ to: ["a@example.com", "b@example.com", "c@example.com"], subject: "Hi\nthere", heading: "Hi", paragraphs: ["Body"], replyTo: "office@example.com" }, { error: (details) => errors.push(JSON.stringify(details)) });
+    assert.deepEqual(outcome, { status: "sent", count: 2 });
+    assert.deepEqual(sent.map((input) => input.Destination.ToAddresses), [["a@example.com"], ["b@example.com"], ["c@example.com"]]);
+    assert.equal(sent[0]!.FromEmailAddress, "VivaWorkbench <notifications@mail.example.com>");
+    assert.deepEqual(sent[0]!.ReplyToAddresses, ["office@example.com"]);
+    assert.equal(sent[0]!.Content.Simple.Subject.Data, "Hi there");
+    assert.match(sent[0]!.Content.Simple.Body.Html.Data, /<h1/);
+    assert.match(sent[0]!.Content.Simple.Body.Text.Data, /Body/);
+    // The failure is logged by its reason only, never the address.
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /MessageRejected/);
+    assert.doesNotMatch(errors[0]!, /b@example\.com/);
+  } finally {
+    SESv2Client.prototype.send = realSend;
+    for (const [name, value] of [["EMAIL_PROVIDER", before.provider], ["RESEND_API_KEY", before.key], ["EMAIL_FROM", before.from]] as const) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
   }
 });
 
