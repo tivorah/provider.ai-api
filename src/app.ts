@@ -91,7 +91,7 @@ export function buildApp(options: BuildOptions = {}) {
   // Live updates: listens for database change announcements (migration 0038). Tests and the in-memory store run without it.
   app.decorate("changes", createChangeHub({ databaseUrl: options.repository ? undefined : process.env.DATABASE_URL, log: app.log }));
 
-  app.get("/health", async () => ({ status: "ok", service: "provider-ai-api" }));
+  app.get("/health", async () => ({ status: "ok", service: "vivaworkbench-api" }));
   app.register(async (api) => {
     api.register(authRoutes, { prefix: "/auth" });
     api.register(dashboardRoutes);
