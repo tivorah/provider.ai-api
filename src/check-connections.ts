@@ -8,6 +8,7 @@ import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { createDatabaseClient } from "./db/connection.js";
 import { looksLikePlaceholder } from "./ai/assistant.js";
+import { aiClient, bedrockModel, onBedrock } from "./ai-usage/meter.js";
 
 type Result = { name: string; state: "ok" | "off" | "fail"; detail: string };
 const results: Result[] = [];
@@ -33,6 +34,7 @@ async function database() {
 async function assistant() {
   const key = process.env.ANTHROPIC_API_KEY ?? process.env.ANTHROPIC_AUTH_TOKEN;
   if (process.env.AI_ASSISTANT_ENABLED !== "true") return report("Sage assistant", "off", "AI_ASSISTANT_ENABLED is not \"true\"");
+  if (onBedrock()) return bedrockAssistant();
   if (!key) return report("Sage assistant", "fail", "ANTHROPIC_API_KEY is not set");
   if (looksLikePlaceholder(key)) return report("Sage assistant", "fail", "ANTHROPIC_API_KEY still holds the placeholder from .env.example — paste the real key");
   const model = process.env.ANTHROPIC_MODEL ?? "claude-opus-5-5";
@@ -47,6 +49,22 @@ async function assistant() {
     else if (error instanceof Anthropic.RateLimitError) report("Sage assistant", "ok", "key accepted (the account is rate limited right now)");
     else if (error instanceof Anthropic.APIError) report("Sage assistant", "fail", `request failed (${error.status ?? "no status"}) — ${error.message.slice(0, 160)}`);
     else report("Sage assistant", "fail", `could not reach the service — ${error instanceof Error ? error.message : "unknown error"}`);
+  }
+}
+
+/** On Bedrock there is no key: the server's AWS role is used. One tiny request proves the role may call the model. */
+async function bedrockAssistant() {
+  const model = bedrockModel(process.env.ANTHROPIC_MODEL ?? "claude-haiku-5-5");
+  const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
+  if (!region) return report("Sage assistant", "fail", "AI_PROVIDER=bedrock but AWS_REGION is not set");
+  try {
+    const reply = await aiClient({ timeout: 30_000, maxRetries: 1 }).messages.create({ model, max_tokens: 16, messages: [{ role: "user", content: "Reply with the single word: ready" }] });
+    report("Sage assistant", "ok", `Bedrock (${region}) accepted the server's AWS role, ${model} answered (${reply.usage.input_tokens} in / ${reply.usage.output_tokens} out tokens)`);
+  } catch (error) {
+    if (error instanceof Anthropic.PermissionDeniedError) report("Sage assistant", "fail", `the server's AWS role may not use ${model} (403), or model access is not enabled in Bedrock`);
+    else if (error instanceof Anthropic.NotFoundError) report("Sage assistant", "fail", `model "${model}" was not found in ${region} — check ANTHROPIC_MODEL and BEDROCK_MODEL_PREFIX`);
+    else if (error instanceof Anthropic.APIError) report("Sage assistant", "fail", `Bedrock request failed (${error.status ?? "no status"}) — ${error.message.slice(0, 160)}`);
+    else report("Sage assistant", "fail", `could not reach Bedrock — ${error instanceof Error ? error.message.slice(0, 160) : "unknown error"}`);
   }
 }
 

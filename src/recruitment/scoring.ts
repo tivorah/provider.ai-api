@@ -15,7 +15,7 @@
  * never sent to the model: only the job, the criteria, the answers and the documents' contents.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { aiClient } from "../ai-usage/meter.js";
+import { aiClient, aiCredentialsPresent } from "../ai-usage/meter.js";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { createHash, randomUUID } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
@@ -111,7 +111,7 @@ let sharedClient: Anthropic | undefined;
 const client = () => (sharedClient ??= aiClient({ timeout: 90_000, maxRetries: 1 }));
 export const assessmentModel = () => process.env.ANTHROPIC_RECRUITMENT_MODEL || process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
 /** AI scoring runs when Sage is on and a key is set. Candidate documents are then sent to Anthropic for the assessment. */
-export const aiScoringAvailable = () => process.env.AI_ASSISTANT_ENABLED === "true" && Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+export const aiScoringAvailable = () => process.env.AI_ASSISTANT_ENABLED === "true" && aiCredentialsPresent();
 
 function documentBlocks(documents: ApplicationDocument[]): Anthropic.ContentBlockParam[] {
   const blocks: Anthropic.ContentBlockParam[] = [];

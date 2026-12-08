@@ -16,6 +16,15 @@ export const modelPrices: Array<{ match: RegExp; price: ModelPrice }> = [
 ];
 /** An unknown model is charged like the dearest everyday model, so a new name never comes out free. */
 export const fallbackPrice: ModelPrice = { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5 };
+/**
+ * Claude on Amazon Bedrock through a regional profile (au., apac., us., eu.…) costs this much more than the list price;
+ * the global profile costs the list price. Production runs on the Australian profile so requests stay in Australia.
+ */
+export const bedrockRegionalPremium = 1.1;
+export function providerPremium(env: NodeJS.ProcessEnv = process.env): number {
+  if (env.AI_PROVIDER?.trim().toLowerCase() !== "bedrock") return 1;
+  return (env.BEDROCK_MODEL_PREFIX ?? "au.").trim().toLowerCase().startsWith("global.") ? 1 : bedrockRegionalPremium;
+}
 /** Each web search the AI runs, in US dollars. */
 export const webSearchUsd = 0.01;
 /** US dollars to Australian dollars, for our own cost figures. */

@@ -9,7 +9,7 @@
  * writing matters. Override with ANTHROPIC_LEADS_MODEL.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { aiClient } from "../ai-usage/meter.js";
+import { aiClient, aiCredentialsPresent } from "../ai-usage/meter.js";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import { extractByRules, findNdisNumber, fundings, isNdisNumber, looksLikeEnquiry, missingQuestions, relationships, serviceCatalogue, serviceLabel, startTimings, templateFollowUp, templateReply, type LeadFacts, type LeadSettings } from "../leads/rules.js";
@@ -17,7 +17,7 @@ import { extractByRules, findNdisNumber, fundings, isNdisNumber, looksLikeEnquir
 let sharedClient: Anthropic | undefined;
 const client = () => (sharedClient ??= aiClient({ timeout: 90_000, maxRetries: 1 }));
 export const leadsModel = () => process.env.ANTHROPIC_LEADS_MODEL || "claude-sonnet-5-5";
-export const leadsAiAvailable = () => process.env.AI_ASSISTANT_ENABLED === "true" && Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+export const leadsAiAvailable = () => process.env.AI_ASSISTANT_ENABLED === "true" && aiCredentialsPresent();
 /**
  * Each organisation's monthly allowance. `allow` is asked before every call (false: the rules and templates do the
  * work instead); `spent` records what the call used. Without one, nothing is limited (tests, scripts).

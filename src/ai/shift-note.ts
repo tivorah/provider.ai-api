@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { aiClient } from "../ai-usage/meter.js";
+import { aiClient, aiCredentialsPresent } from "../ai-usage/meter.js";
 
 /**
  * AI-assisted shift notes run on Claude only. The default is Claude Haiku 5.5, the lowest-cost model, which is
@@ -9,9 +9,9 @@ export const DEFAULT_NOTE_MODEL = "claude-haiku-5-5";
 
 const INSTRUCTIONS = "Rewrite the support worker's observations as a concise, factual shift note in Australian English. Use only facts supplied by the worker. Do not infer a diagnosis, invent activities, outcomes, times or medication, or add recommendations. Preserve uncertainty. Return only the note. The worker must review it before submission.";
 
-/** True when Claude credentials are present. */
+/** True when Claude can be reached: an API key, or the server's AWS access on Bedrock. */
 export function shiftNoteConfigured() {
-  return Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+  return aiCredentialsPresent();
 }
 
 let client: Anthropic | undefined;

@@ -11,7 +11,7 @@
  * A bot never repeats itself: reminders and send-backs are recorded, and each has a limit before a person is asked to step in.
  */
 import { assistantConfigured, runAssistant } from "../ai/assistant.js";
-import { findSectorNews } from "../ai/news.js";
+import { findSectorNews, NEWS_UNAVAILABLE_ON_BEDROCK } from "../ai/news.js";
 import { buildPrincipal } from "../auth/principal.js";
 import { incidentNotReportedEmail, invoiceReminderEmail, noteMissingEmail, noteSentBackEmail, shiftOfferEmail, when } from "../email/messages.js";
 import type { EmailMessage, EmailOutcome } from "../email/send.js";
@@ -23,7 +23,7 @@ import type { RosterStore } from "../roster/store.js";
 import type { LeadEngine } from "../leads/engine.js";
 import { randomUUID } from "node:crypto";
 import type { AiFeature } from "../ai-usage/config.js";
-import { isCreditsRefusal, refusalMessage, type AiScope } from "../ai-usage/meter.js";
+import { isCreditsRefusal, onBedrock, refusalMessage, type AiScope } from "../ai-usage/meter.js";
 import type { GateResult } from "../ai-usage/logic.js";
 /** What a bot run needs from AI credits. */
 export interface BotUsage { check(scope: AiScope): Promise<GateResult>; run<T>(scope: AiScope, work: () => Promise<T>): Promise<T> }
@@ -347,6 +347,7 @@ async function checkNotes({ repository, bots, send }: Dependencies, bot: Bot, op
 /** Scout. Reads the web for what has changed for disability providers and writes a short read-up with its sources. */
 async function watchNews({ bots, log }: Dependencies, bot: Bot): Promise<BotResult> {
   if (!assistantConfigured()) return { status: "failed", summary: `${bot.name} needs Sage to be switched on for this workspace before it can read the web.`, findings: [] };
+  if (onBedrock()) return { status: "failed", summary: NEWS_UNAVAILABLE_ON_BEDROCK, findings: [] };
   const items = await findSectorNews(await bots.reportedLinks(bot.id), log);
   if (!items.length) return { status: "ok", summary: "Nothing new worth your time since the last read-up.", findings: [] };
   return { status: "ok", summary: `${plural(items.length, "update")} for disability providers, most important first.`, findings: items.map((item): Finding => ({ title: item.title, detail: item.summary, brief: item.title, url: item.url, source: item.source, tone: "info" })) };

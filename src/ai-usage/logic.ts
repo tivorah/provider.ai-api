@@ -4,7 +4,7 @@
  * ahead, which alerts are due and what the month is likely to come to.
  */
 import {
-  aiFeatures, audPerCredit, defaultCreditsPerRun, fallbackPrice, markup, measuredAfterRuns, modelPrices, plans, runsPerMonth, usdToAud, webSearchUsd,
+  aiFeatures, audPerCredit, defaultCreditsPerRun, fallbackPrice, markup, measuredAfterRuns, modelPrices, plans, providerPremium, runsPerMonth, usdToAud, webSearchUsd,
   type AiFeature, type ModelPrice, type PlanKey,
 } from "./config.js";
 
@@ -19,7 +19,7 @@ export function costAud(usage: TokenUsage, model: string): number {
   const price = priceFor(model);
   const usd = (usage.inputTokens * price.input + usage.outputTokens * price.output + usage.cacheReadTokens * price.cacheRead + usage.cacheWriteTokens * price.cacheWrite) / 1_000_000
     + usage.webSearches * webSearchUsd;
-  return usd * usdToAud;
+  return usd * providerPremium() * usdToAud;
 }
 /** Credits a call uses: our price for it, in credits, to two decimal places. A call that used anything costs at least 0.01. */
 export function creditsFor(usage: TokenUsage, model: string): number {

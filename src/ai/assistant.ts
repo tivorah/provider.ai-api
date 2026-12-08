@@ -8,7 +8,7 @@
  * details, alerts and case notes are never sent to the model.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { aiClient } from "../ai-usage/meter.js";
+import { aiClient, aiCredentialsPresent } from "../ai-usage/meter.js";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import { can } from "../auth/permissions.js";
@@ -260,8 +260,7 @@ export function buildAssistantTools(repository: Repository, principal: Principal
 export const looksLikePlaceholder = (value: string) => value.trim().length < 12 || /^(your|change|replace|example|todo|xxx|<|\.\.\.)/i.test(value.trim());
 
 export function assistantConfigured() {
-  const key = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN;
-  return process.env.AI_ASSISTANT_ENABLED === "true" && Boolean(key) && !looksLikePlaceholder(key!);
+  return process.env.AI_ASSISTANT_ENABLED === "true" && aiCredentialsPresent();
 }
 
 /** What Sage is doing while it looks things up, in the person's words (never the tool's name). */

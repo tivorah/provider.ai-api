@@ -5,9 +5,9 @@ import { buildApp } from "../app.js";
 import { can } from "../auth/permissions.js";
 import { MemoryRepository } from "../repositories/index.js";
 import type { OrganisationMember } from "../domain.js";
-import { alertThresholds } from "./config.js";
+import { alertThresholds, providerPremium } from "./config.js";
 import { allocate, creditsFor, crossedThresholds, decide, defaultSettings, emptyUsage, forecast, monthOf, topUpsLeft, type TokenUsage } from "./logic.js";
-import { aiClient, isCreditsRefusal, meteredFetch, refusalMessage, settleUsage, withAi, type Metering } from "./meter.js";
+import { aiClient, bedrockModel, isCreditsRefusal, meteredFetch, refusalMessage, settleUsage, withAi, type Metering } from "./meter.js";
 import { createUsageService } from "./service.js";
 import { usageFor } from "./shared.js";
 import { createMemoryUsageStore } from "./store.js";
@@ -221,6 +221,60 @@ test("credits: a streamed answer's usage is read from its events, including web 
     await settleUsage();
   });
   assert.deepEqual(recorded[0], { usage: { inputTokens: 5000, outputTokens: 640, cacheReadTokens: 0, cacheWriteTokens: 2000, webSearches: 2 }, model: "claude-sonnet-5-5" });
+});
+
+test("bedrock: models get their Australian name, and the regional price premium applies only there", () => {
+  const saved = { AI_PROVIDER: process.env.AI_PROVIDER, BEDROCK_MODEL_PREFIX: process.env.BEDROCK_MODEL_PREFIX };
+  try {
+    delete process.env.BEDROCK_MODEL_PREFIX;
+    assert.equal(bedrockModel("claude-haiku-5-5"), "au.anthropic.claude-haiku-5-5");
+    assert.equal(bedrockModel("global.anthropic.claude-haiku-5-5"), "global.anthropic.claude-haiku-5-5", "a full name is kept");
+    process.env.BEDROCK_MODEL_PREFIX = "global.anthropic.";
+    assert.equal(bedrockModel("claude-sonnet-5-5"), "global.anthropic.claude-sonnet-5-5");
+    assert.equal(providerPremium({ AI_PROVIDER: "anthropic" }), 1);
+    assert.equal(providerPremium({ AI_PROVIDER: "bedrock" }), 1.1, "the Australian profile is the default");
+    assert.equal(providerPremium({ AI_PROVIDER: "bedrock", BEDROCK_MODEL_PREFIX: "global." }), 1);
+    process.env.AI_PROVIDER = "bedrock"; delete process.env.BEDROCK_MODEL_PREFIX;
+    // Haiku on Bedrock in Australia: a million input tokens is US$0.10 × 1.1 → A$0.1705 → ×2.5 = 42.63 credits.
+    assert.equal(creditsFor(usage({ inputTokens: 1_000_000 }), "claude-haiku-5-5"), 42.63);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
+
+test("bedrock: calls go to the Australian model on Bedrock, signed, and are checked and counted like any other", async () => {
+  const saved = { AI_PROVIDER: process.env.AI_PROVIDER, AWS_REGION: process.env.AWS_REGION, AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY, BEDROCK_MODEL_PREFIX: process.env.BEDROCK_MODEL_PREFIX };
+  Object.assign(process.env, { AI_PROVIDER: "bedrock", AWS_REGION: "ap-southeast-2", AWS_ACCESS_KEY_ID: "AKIDEXAMPLETESTONLY", AWS_SECRET_ACCESS_KEY: "test-secret-for-signing-only" });
+  delete process.env.BEDROCK_MODEL_PREFIX;
+  try {
+    const sent: Array<{ url: string; body: Record<string, unknown>; signed: boolean }> = [];
+    const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      sent.push({ url: request.url, body: JSON.parse(await request.text()) as Record<string, unknown>, signed: (request.headers.get("authorization") ?? "").startsWith("AWS4-HMAC-SHA256") });
+      return new Response(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [{ type: "text", text: "ready" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 900, output_tokens: 12, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const recorded: Array<{ usage: TokenUsage; model: string }> = [];
+    let allow = true;
+    const metering: Metering = { check: async () => (allow ? { ok: true } : { ok: false, reason: "used_up", message: "Your AI credits are used up for now." }), record: async (_scope, used, model) => { recorded.push({ usage: used, model }); } };
+    const client = aiClient({ fetch: fake, maxRetries: 0 });
+    const ask = () => client.messages.create({ model: "claude-haiku-5-5", max_tokens: 16, messages: [{ role: "user", content: "Say ready" }] });
+    const reply = await withAi(metering, { organisationId: ORG, feature: "sage" }, async () => { const answer = await ask(); await settleUsage(); return answer; });
+    assert.equal(reply.content[0]?.type === "text" ? reply.content[0].text : "", "ready");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.url, "https://bedrock-runtime.ap-southeast-2.amazonaws.com/model/au.anthropic.claude-haiku-5-5/invoke");
+    assert.equal(sent[0]!.body.model, undefined, "the model travels in the address, not the body");
+    assert.ok(sent[0]!.body.anthropic_version, "Bedrock's version field is set");
+    assert.equal(sent[0]!.signed, true, "the request is signed with the server's AWS credentials");
+    assert.deepEqual(recorded[0]?.usage, { inputTokens: 900, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0, webSearches: 0 });
+    // Out of credits: nothing goes to Bedrock, and the caller gets the same refusal as on the Anthropic API.
+    allow = false;
+    await withAi(metering, { organisationId: ORG, feature: "sage" }, async () => {
+      await assert.rejects(ask(), (error: unknown) => isCreditsRefusal(error) && refusalMessage(error) === "Your AI credits are used up for now.");
+    });
+    assert.equal(sent.length, 1);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
 });
 
 test("credits: Stripe signatures are checked, stale ones refused, and a payment adds credits once", async () => {

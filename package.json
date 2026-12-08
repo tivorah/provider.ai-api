@@ -26,7 +26,8 @@
     "db:seed:leads": "node --env-file-if-exists=.env --import tsx src/db/seed-leads.ts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.11.0",
+    "@anthropic-ai/bedrock-sdk": "^1.2.1",
+    "@anthropic-ai/sdk": "^1.18.0",
     "@better-auth/drizzle-adapter": "1.7.4",
     "@fastify/cors": "latest",
     "@fastify/helmet": "latest",

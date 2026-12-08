@@ -44,7 +44,7 @@ function openClient(databaseUrl: string, max: number): Client {
   const ca = process.env.DATABASE_CA_CERT?.replace(/\\n/g, "\n").trim() || (existsSync(caFile) ? readFileSync(caFile, "utf8").trim() : undefined);
   if (sslMode === "no-verify" || (!local && sslMode === "disable")) throw new Error("Remote DATABASE_URL must use TLS");
   const stagingTls = !local && process.env.NODE_ENV !== "production" && sslMode === "require" && !ca;
-  if (!local && !ca && !stagingTls) throw new Error("Remote DATABASE_URL requires an Aiven CA certificate, or sslmode=require outside production");
+  if (!local && !ca && !stagingTls) throw new Error("Remote DATABASE_URL requires the database's CA certificate (DATABASE_CA_CERT or DATABASE_CA_CERT_FILE: Amazon RDS or Aiven), or sslmode=require outside production");
   if (ca || stagingTls) url.searchParams.delete("sslmode");
   url.searchParams.delete("uselibpqcompat");
   const connectTimeout = positiveInt(process.env.DATABASE_CONNECT_TIMEOUT_MS, 10_000);

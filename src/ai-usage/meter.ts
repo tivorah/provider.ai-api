@@ -9,7 +9,8 @@
  * route, bot or engine that starts it. Every retry, tool-runner turn and web search is counted, because each is its
  * own request. Nothing about the content is read or kept: only the usage numbers and the model.
  */
-import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
+import Anthropic, { type ClientOptions, type Middleware } from "@anthropic-ai/sdk";
+import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AiFeature } from "./config.js";
 import { emptyUsage, type GateResult, type TokenUsage } from "./logic.js";
@@ -102,19 +103,18 @@ const requestedModel = (body: unknown) => {
   try { return (JSON.parse(body) as { model?: string }).model ?? "unknown"; } catch { return "unknown"; }
 };
 
-/** The fetch every AI client uses. Outside a `withAi` scope it is plain fetch (connection checks, scripts). */
-export const meteredFetch = (base: typeof fetch = fetch): typeof fetch => async (input, init) => {
+/** Checks one AI request against the business's credits, sends it, and records what the answer says it used. */
+async function meter(url: string, body: unknown, send: () => Promise<Response>): Promise<Response> {
   const context = storage.getStore();
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  if (!context || !isMessagesCall(url)) return base(input, init);
+  if (!context || !isMessagesCall(url)) return send();
   let verdict: GateResult = { ok: true };
   // If the credits store cannot answer (database briefly away), the call goes ahead and is recorded when it can be.
   try { verdict = await context.metering.check(context.scope); } catch (error) { context.metering.warn?.({ reason: (error as Error).message?.slice(0, 160) }, "AI credits check failed; the call went ahead"); }
   if (!verdict.ok) {
     return new Response(JSON.stringify({ type: "error", error: { type: CREDITS_ERROR, message: verdict.message, reason: verdict.reason } }), { status: 402, headers: { "content-type": "application/json" } });
   }
-  const model = requestedModel(init?.body);
-  const response = await base(input, init);
+  const model = requestedModel(body);
+  const response = await send();
   if (!response.ok) return response;
   const copy = response.clone();
   const scope = context.scope;
@@ -123,9 +123,59 @@ export const meteredFetch = (base: typeof fetch = fetch): typeof fetch => async 
     .catch((error) => context.metering.warn?.({ reason: (error as Error).message?.slice(0, 160) }, "AI usage could not be recorded"));
   context.pending.push(job);
   return response;
+}
+
+/** The fetch every Anthropic API client uses. Outside a `withAi` scope it is plain fetch (connection checks, scripts). */
+export const meteredFetch = (base: typeof fetch = fetch): typeof fetch => async (input, init) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  return meter(url, init?.body, () => base(input, init));
+};
+
+// ---- Which provider answers: the Anthropic API (development), or Claude on Amazon Bedrock (production, in Australia)
+
+/** True when AI calls go to Claude on Amazon Bedrock (AI_PROVIDER=bedrock) instead of the Anthropic API. */
+export const onBedrock = () => process.env.AI_PROVIDER?.trim().toLowerCase() === "bedrock";
+/**
+ * The Bedrock name for a model. The code names models the Anthropic way (claude-haiku-5-5); on Bedrock each is called
+ * through an inference profile, "au." by default so requests are only processed in Australia. A name that already
+ * carries a prefix (au.anthropic…, global.anthropic…) is used as it is.
+ */
+export function bedrockModel(model: string): string {
+  if (model.includes(".")) return model;
+  const prefix = (process.env.BEDROCK_MODEL_PREFIX ?? "au.").trim();
+  return `${prefix}${prefix.endsWith("anthropic.") ? "" : "anthropic."}${model}`;
+}
+/** True when there is a way to reach Claude: AWS access on Bedrock (the server's role), or an API key otherwise. */
+export function aiCredentialsPresent(): boolean {
+  if (onBedrock()) return Boolean(process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION);
+  const key = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN;
+  return Boolean(key?.trim()) && !/^(your|change|replace|example|todo|xxx|<|\.\.\.)/i.test(key!.trim()) && key!.trim().length >= 12;
+}
+
+/**
+ * On Bedrock the meter sits in the client's middleware: it sees each request in the Anthropic shape (with the model
+ * named) and each answer after the client has turned Bedrock's event stream back into the usual one, so reading usage
+ * works the same for both providers. It also gives the model its Bedrock name.
+ */
+const bedrockMiddleware: Middleware = async (request, next) => {
+  let body = request.body;
+  if (typeof body === "string" && isMessagesCall(request.url)) {
+    try {
+      const parsed = JSON.parse(body) as { model?: string };
+      if (parsed.model) { parsed.model = bedrockModel(parsed.model); body = JSON.stringify(parsed); }
+    } catch { /* not JSON: sent as it is */ }
+  }
+  const outgoing = { ...request, body };
+  return meter(request.url, body, () => next(outgoing));
 };
 
 /** An AI client whose every request is checked and counted against the business it is working for. */
 export function aiClient(options: ClientOptions = {}): Anthropic {
+  if (onBedrock()) {
+    const { apiKey: _apiKey, authToken: _authToken, ...rest } = options;
+    const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "ap-southeast-2";
+    // The same messages API: callers use it exactly as they would the Anthropic client.
+    return new AnthropicBedrock({ ...rest, awsRegion: region, middleware: [bedrockMiddleware] }) as unknown as Anthropic;
+  }
   return new Anthropic({ ...options, fetch: meteredFetch(options.fetch as typeof fetch | undefined) });
 }

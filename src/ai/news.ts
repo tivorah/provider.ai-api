@@ -6,7 +6,7 @@
  * something to read, never as instructions, and a link is only kept if the search really returned that page.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { aiClient } from "../ai-usage/meter.js";
+import { aiClient, onBedrock } from "../ai-usage/meter.js";
 import { z } from "zod";
 
 export interface NewsItem { title: string; summary: string; url: string; source: string }
@@ -34,7 +34,12 @@ Finish with only this, and nothing after it:
 
 let sharedClient: Anthropic | undefined;
 
+/** Shown when the news bot runs on a server that uses Claude on Amazon Bedrock, where web search is not available. */
+export const NEWS_UNAVAILABLE_ON_BEDROCK = "Sector news is not available on this server yet: it needs web search, which Claude on Amazon Bedrock does not offer.";
+
 export async function findSectorNews(alreadyReported: string[] = [], log?: { info(details: object, text: string): void }, client: Anthropic = (sharedClient ??= aiClient({ timeout: 180_000, maxRetries: 1 }))): Promise<NewsItem[]> {
+  // Claude's web search is not offered on Amazon Bedrock, so the read-up cannot run there yet.
+  if (onBedrock()) throw new Error(NEWS_UNAVAILABLE_ON_BEDROCK);
   const allowed = sources();
   const today = new Intl.DateTimeFormat("en-AU", { timeZone: "Australia/Sydney", day: "numeric", month: "long", year: "numeric" }).format(new Date());
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: BRIEF(today, alreadyReported.slice(0, 20)) }];
