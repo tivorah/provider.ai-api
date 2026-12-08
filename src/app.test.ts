@@ -1674,6 +1674,26 @@ test("email: messages are built safely, Zoho's region is checked, and nothing wo
 });
 
 // ── Integration sign-in return ─────────────────────────────────────────────────
+test("a failed integration sign-in goes back to the Integrations screen it started on, saying why", async () => {
+  const prior = { secret: process.env.AUTH_SECRET, origins: process.env.WEB_ORIGINS, app: process.env.WEB_APP_URL };
+  process.env.AUTH_SECRET = secret; process.env.WEB_ORIGINS = "https://example.test,https://www.example.test"; delete process.env.WEB_APP_URL;
+  const { signOAuthState } = await import("./integrations/crypto.js");
+  const app = buildApp({ repository: new MemoryRepository(), authSecret: secret, logger: false });
+  try {
+    const state = (fields: Record<string, string>) => signOAuthState({ integration: "xero", organisationId: randomUUID(), userId: randomUUID(), nonce: randomUUID(), expiresAt: String(Date.now() + 60_000), ...fields });
+    const go = async (query: string) => { const response = await app.inject({ method: "GET", url: `/v1/integrations/xero/callback?${query}` }); assert.equal(response.statusCode, 302); return response.headers.location; };
+    assert.equal(await go(`error=access_denied&state=${state({ from: "https://www.example.test" })}`), "https://www.example.test/#/integrations?integration=xero&status=error&reason=denied", "cancelled at Xero: back to the www address it started on");
+    assert.equal(await go(`code=x&state=${state({ from: "https://example.test", expiresAt: "1" })}`), "https://example.test/#/integrations?integration=xero&status=error&reason=expired");
+    assert.equal(await go(`code=x&state=${state({})}`), "https://example.test/#/integrations?integration=xero&status=error&reason=forbidden", "a person who is not a member any more");
+    assert.equal(await go(`error=access_denied&state=${state({ from: "https://evil.example" })}`), "https://example.test/#/integrations?integration=xero&status=error&reason=denied", "an address that is not ours is never followed");
+    assert.equal(await go("code=x&state=forged"), "https://example.test/#/integrations?integration=xero&status=error&reason=expired", "an unreadable state still lands on Integrations");
+  } finally {
+    await app.close();
+    for (const [key, value] of [["AUTH_SECRET", prior.secret], ["WEB_ORIGINS", prior.origins], ["WEB_APP_URL", prior.app]] as const) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
+
+// ── Two-step sign-in by email ──────────────────────────────────────────────────
 test("two-step sign-in holds the session until the emailed code is entered", async () => {
   const priorFetch = globalThis.fetch;
   const priorKey = process.env.RESEND_API_KEY;

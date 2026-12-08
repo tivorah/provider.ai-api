@@ -12,6 +12,7 @@ import type { IntegrationConnection } from "../domain.js";
 import type { SessionPrincipal as Principal } from "../domain.js";
 import { decryptSecret, encryptSecret, signOAuthState, verifyOAuthState } from "../integrations/crypto.js";
 import { holdSignIn, takeSignIn } from "../integrations/sign-in-hold.js";
+import { returnOrigin, webOrigin } from "../leads/present.js";
 import { assistantConfigured } from "../ai/assistant.js";
 import { createFinanceStore, type FinanceStore } from "../finance/store.js";
 import { arrangeColumns } from "../integrations/arrange.js";
@@ -30,6 +31,8 @@ import { isCreditsRefusal, refusalMessage } from "../ai-usage/meter.js";
 const NEVER = "9999-12-31T00:00:00.000Z";
 const MAX_FILE_CHARACTERS = 2_000_000;
 const callbackQuery = z.object({ code: z.string().min(1).max(2048), state: z.string().min(1).max(2048) });
+/** Why a sign-in at another service did not finish, sent back to the app so it can say what to do next. */
+const callbackReason = (message: string) => message === "OAUTH_DENIED" ? "denied" : message === "OAUTH_STATE_EXPIRED" ? "expired" : message === "OAUTH_STATE_FORBIDDEN" ? "forbidden" : "failed";
 const source = { entity: z.enum(importEntities), file: z.object({ name: z.string().trim().min(1).max(200), text: z.string().min(1).max(MAX_FILE_CHARACTERS) }).strict().optional(), mapping: z.record(z.string().max(40), z.string().max(200).nullable()).optional() };
 const previewBody = z.object(source).strict();
 const importBody = z.object({ ...source, selected: z.array(z.string().min(1).max(200)).min(1).max(2000) }).strict();
@@ -41,8 +44,6 @@ const needs: Record<ImportEntity, { resource: "participants" | "recruitment" | "
 const mayAdd = (principal: Principal, entity: ImportEntity) => can(principal, needs[entity].resource, "manage");
 type AnyRow = (PreviewRow | SheetRow) & { plan?: unknown };
 
-/** Where the browser is sent after signing in at the other service: the first configured web origin (never a value from the request). */
-const webOrigin = () => (process.env.WEB_ORIGINS ?? process.env.WEB_ORIGIN ?? "http://localhost:5173").split(",").map((origin) => origin.trim()).filter(Boolean)[0] ?? "http://localhost:5173";
 const canEncrypt = () => { try { encryptSecret("check"); return true; } catch { return false; } };
 /** Whether this deployment can offer the integration at all. A file upload needs nothing; the others need somewhere safe to keep the credential. */
 const available = (integration: Integration) => integration.connect.kind === "file" || (canEncrypt() && (integration.connect.kind !== "oauth" || (integration.connect.configured() && (process.env.AUTH_SECRET ?? "").length >= 32)));
@@ -165,7 +166,8 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
     if (!integration || integration.connect.kind !== "oauth") return unknown(reply);
     if (!can(principal, "integrations", "manage")) return reply.code(403).send({ error: { code: "ADMIN_REQUIRED", message: `Only an organisation owner or administrator can connect ${integration.name}` } });
     if (!available(integration)) return reply.code(503).send({ error: { code: code(integration, "NOT_CONFIGURED"), message: `${integration.name} is not switched on for this VivaWorkbench yet` } });
-    const state = signOAuthState({ integration: integration.id, organisationId: principal.organisation.id, userId: principal.id, nonce: randomUUID(), expiresAt: String(Date.now() + 10 * 60_000) });
+    // `from` is the web address the person started on (e.g. with or without www), so the callback returns them there.
+    const state = signOAuthState({ integration: integration.id, organisationId: principal.organisation.id, userId: principal.id, nonce: randomUUID(), expiresAt: String(Date.now() + 10 * 60_000), from: returnOrigin(request.headers.origin) });
     return { data: { authorizeUrl: integration.connect.authorizeUrl(state) } };
   });
 
@@ -175,21 +177,30 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
   app.get("/integrations/:id/callback", { config: limited(10) }, async (request, reply) => {
     const integration = findIntegration((request.params as { id: string }).id);
     if (!integration || integration.connect.kind !== "oauth") return unknown(reply);
-    const back = (status: string) => reply.redirect(`${webOrigin()}/#/integrations?integration=${integration.id}&status=${status}`);
+    // Wherever it ends, the browser goes back to the Integrations screen it started on, with this integration open.
+    let origin = webOrigin();
+    const back = (status: string, extra = "") => reply.redirect(`${origin}/#/integrations?integration=${integration.id}&status=${status}${extra}`);
     try {
-      const query = callbackQuery.safeParse(request.query);
+      const raw = request.query as Record<string, unknown>;
+      // Read the state first, even when the service refused, so the person lands on the address they started from.
+      let state: Record<string, string> | undefined;
+      try { state = typeof raw.state === "string" ? verifyOAuthState(raw.state) : undefined; } catch { state = undefined; }
+      if (state?.integration === integration.id) origin = returnOrigin(state.from);
+      // The person said no (or cancelled) at the other service.
+      if (typeof raw.error === "string") throw new Error("OAUTH_DENIED");
+      const query = callbackQuery.safeParse(raw);
       if (!query.success) throw new Error("OAUTH_CALLBACK_INVALID");
-      const state = verifyOAuthState(query.data.state);
-      if (state.integration !== integration.id || !(Number(state.expiresAt) >= Date.now()) || !state.organisationId || !state.userId) throw new Error("OAUTH_STATE_EXPIRED");
+      if (!state || state.integration !== integration.id || !(Number(state.expiresAt) >= Date.now()) || !state.organisationId || !state.userId) throw new Error("OAUTH_STATE_EXPIRED");
       const member = await app.repository.getPrincipal(state.userId, state.organisationId);
       if (!member || member.membership.status === "suspended" || !can({ role: member.membership.role, permissions: effectivePermissions(member.membership) }, "integrations", "manage")) throw new Error("OAUTH_STATE_FORBIDDEN");
       const granted = await integration.connect.exchange(query.data.code);
       const hold = await holdSignIn(app.repository, `integration:${integration.id}`, { organisationId: state.organisationId, userId: state.userId }, granted);
-      return reply.redirect(`${webOrigin()}/#/integrations?integration=${integration.id}&status=confirm&hold=${hold}`);
+      return back("confirm", `&hold=${hold}`);
     } catch (error) {
       // Only the reason is logged: the request carries a one-time code and the service's replies carry tokens.
-      request.log.error({ integration: integration.id, reason: error instanceof Error ? error.message : "unknown" }, "integration callback failed");
-      return back("error");
+      const reason = error instanceof Error ? error.message : "unknown";
+      request.log.error({ integration: integration.id, reason }, "integration callback failed");
+      return back("error", `&reason=${callbackReason(reason)}`);
     }
   });
 
