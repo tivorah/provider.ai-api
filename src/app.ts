@@ -33,6 +33,7 @@ import { botRoutes } from "./routes/bots.js";
 import { accessRoutes } from "./routes/access.js";
 import { assistantRoutes } from "./routes/assistant.js";
 import { careersRoutes } from "./routes/careers.js";
+import { jobFeedRoutes } from "./routes/job-feeds.js";
 import { notificationRoutes } from "./routes/notifications.js";
 import { homeRoutes } from "./routes/homes.js";
 import { leadConnectionRoutes } from "./routes/lead-connections.js";
@@ -118,6 +119,7 @@ export function buildApp(options: BuildOptions = {}) {
     api.register(accessRoutes);
     api.register(assistantRoutes);
     api.register(careersRoutes);
+    api.register(jobFeedRoutes);
     api.register(notificationRoutes);
     api.register(aiUsageRoutes);
     api.register(homeRoutes);

@@ -10,7 +10,12 @@ export const jobWorkTypes = ["casual", "part_time", "full_time", "contract"] as 
 /** The word each work type is recognised by, since employers write it freely ("Permanent part-time", "Full time"…). */
 export const jobWorkTypeWord: Record<(typeof jobWorkTypes)[number], string> = { casual: "casual", part_time: "part", full_time: "full", contract: "contract" };
 /** Filters for the public job board. Every search word must appear somewhere in the title, location, organisation or description. */
-export interface PublicJobQuery { search?: string; state?: (typeof jobStates)[number]; type?: (typeof jobWorkTypes)[number]; organisation?: string; postedWithinDays?: number; sort?: "newest" | "oldest" | "title"; limit: number; offset: number; }
+export interface PublicJobQuery {
+  /** One job only (its public page). */
+  id?: string;
+  /** Only jobs that name one of the channels. Otherwise a job with no channels recorded counts as advertised everywhere. */
+  explicitOnly?: boolean;
+  search?: string; state?: (typeof jobStates)[number]; type?: (typeof jobWorkTypes)[number]; organisation?: string; postedWithinDays?: number; sort?: "newest" | "oldest" | "title"; limit: number; offset: number; }
 export const searchWords = (search?: string) => (search ?? "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
 export interface PublicJobListing { id: string; title: string; location: string; employmentType: string; description: string; createdAt: string; organisationName: string; organisationSlug: string; }
 export interface CreateEmployeeInput { firstName: string; lastName: string; email: string; phone?: string; jobTitle: string; employmentType: string; status: "onboarding" | "active"; }

@@ -107,7 +107,9 @@ export class PostgresRepository implements Repository {
   }
 
   async listPublicJobs(channels: string[], query: PublicJobQuery) {
-    const conditions = [eq(jobs.status, "open"), sql`(coalesce(cardinality(${jobs.channels}), 0) = 0 or exists (select 1 from unnest(${jobs.channels}) as advertised(name) where lower(trim(advertised.name)) in (${sql.join(channels.map((channel) => sql`${channel}`), sql`, `)})))`];
+    const named = sql`exists (select 1 from unnest(${jobs.channels}) as advertised(name) where lower(trim(advertised.name)) in (${sql.join(channels.map((channel) => sql`${channel}`), sql`, `)}))`;
+    const conditions = [eq(jobs.status, "open"), query.explicitOnly ? named : sql`(coalesce(cardinality(${jobs.channels}), 0) = 0 or ${named})`];
+    if (query.id) conditions.push(eq(jobs.id, query.id));
     // Every word must match somewhere, so "nurse liverpool" narrows instead of widening.
     for (const word of searchWords(query.search)) { const pattern = likePattern(word.slice(0, 60)); conditions.push(or(ilike(jobs.title, pattern), ilike(jobs.location, pattern), ilike(organisations.name, pattern), ilike(jobs.description, pattern))!); }
     if (query.state) conditions.push(sql`${jobs.location} ~* ${`\\m${query.state}\\M`}`);

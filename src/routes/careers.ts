@@ -15,9 +15,11 @@ import { screeningStoreFor } from "../recruitment/screening-store.js";
  * and the organisation's name. Applications land in the recruitment pipeline.
  */
 /** The business's own careers page. Roles saved before the rename carry "Provider careers page", so both count. */
-const CAREERS_CHANNELS = ["careers page", "provider careers page"];
+export const CAREERS_CHANNELS = ["careers page", "provider careers page"];
 /** The shared board where every business can list roles; a business opts a role in by ticking this channel. Roles saved under the platform's earlier names (Provider.ai, then SupraCare) carry those channel names, so all three count. */
-const BOARD_CHANNELS = ["vivaworkbench job board", "supracare job board", "provider.ai job board"];
+export const BOARD_CHANNELS = ["vivaworkbench job board", "supracare job board", "provider.ai job board"];
+/** Roles listed on Indeed through VivaWorkbench's feed. Indeed sends applicants to the role on the careers page. */
+export const INDEED_CHANNELS = ["indeed"];
 const slug = z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9-]{1,62}$/);
 const application = z.object({
   firstName: z.string().trim().min(1).max(80),
@@ -38,7 +40,9 @@ const application = z.object({
 const advertisedOn = (job: Job, ...names: string[]) => job.status === "open" && (!job.channels?.length || job.channels.some((channel) => names.includes(channel.trim().toLowerCase())));
 const onCareersPage = (job: Job) => advertisedOn(job, ...CAREERS_CHANNELS);
 // A candidate may apply from the organisation's own page or from the shared board.
-const acceptsApplications = (job: Job) => advertisedOn(job, ...CAREERS_CHANNELS, ...BOARD_CHANNELS);
+const acceptsApplications = (job: Job) => advertisedOn(job, ...CAREERS_CHANNELS, ...BOARD_CHANNELS, ...INDEED_CHANNELS);
+/** Only listed on Indeed (so not on the careers page itself): shown when an applicant follows a link to that one role. */
+const indeedOnly = (job: Job) => job.status === "open" && Boolean(job.channels?.some((channel) => INDEED_CHANNELS.includes(channel.trim().toLowerCase())));
 /** What an applicant sees of a question: never which answer is required or what it is checked against. */
 const publicQuestion = (question: ScreeningQuestion) => ({ id: question.id, prompt: question.prompt, kind: question.kind, required: question.required });
 const publicJob = (job: Job, apply: ApplySettings = defaultApplySettings, questions: ScreeningQuestion[] = []) => ({ id: job.id, title: job.title, location: job.location, employmentType: job.employmentType, description: job.description, postedAt: job.createdAt, apply, questions: questions.map(publicQuestion) });
@@ -58,7 +62,9 @@ export const careersRoutes: FastifyPluginAsync = async (app) => {
     const params = z.object({ slug }).safeParse(request.params);
     const organisation = params.success ? await app.repository.getOrganisationBySlug(params.data.slug) : undefined;
     if (!organisation) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "This careers page does not exist" } });
-    const jobs = (await app.repository.listJobs(organisation.id)).filter(onCareersPage);
+    const linked = z.object({ job: z.string().uuid().optional() }).safeParse(request.query);
+    const linkedJob = linked.success ? linked.data.job : undefined;
+    const jobs = (await app.repository.listJobs(organisation.id)).filter((job) => onCareersPage(job) || (job.id === linkedJob && indeedOnly(job)));
     // Role listings are public by design; allow short caching.
     reply.header("cache-control", "public, max-age=60");
     const settings = await app.repository.getJobApplySettings(jobs.map((job) => job.id));

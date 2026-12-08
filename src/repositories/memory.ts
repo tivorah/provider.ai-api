@@ -79,7 +79,7 @@ export class MemoryRepository implements Repository {
     const words = searchWords(query.search);
     const since = query.postedWithinDays ? new Date(Date.now() - query.postedWithinDays * 86_400_000).toISOString() : undefined;
     return this.jobs
-      .filter((job) => job.status === "open" && (!job.channels?.length || job.channels.some((item) => channels.includes(item.trim().toLowerCase()))))
+      .filter((job) => job.status === "open" && (!query.id || job.id === query.id) && ((!query.explicitOnly && !job.channels?.length) || (job.channels ?? []).some((item) => channels.includes(item.trim().toLowerCase()))))
       .map((job) => { const organisation = this.organisations.find((item) => item.id === job.organisationId)!; return { id: job.id, title: job.title, location: job.location, employmentType: job.employmentType, description: job.description, createdAt: job.createdAt, organisationName: organisation.name, organisationSlug: organisation.slug }; })
       .filter((job) => words.every((word) => `${job.title} ${job.location} ${job.organisationName} ${job.description}`.toLowerCase().includes(word)))
       .filter((job) => !query.state || new RegExp(`\\b${query.state}\\b`, "i").test(job.location))
