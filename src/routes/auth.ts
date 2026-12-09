@@ -211,6 +211,42 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     return { data: { expiresAt, resendAfter: RESEND_SECONDS, sendsLeft: MAX_SENDS - challenge.sends - 1 } };
   });
 
+  // ── Forgot password ─────────────────────────────────────────────────────────
+  /**
+   * Emails a one-time reset link (see auth/better-auth.ts). The answer is the same whether or not the email has a
+   * sign-in, so this cannot be used to find out who uses VivaWorkbench. Switched-off sign-ins get no link.
+   */
+  app.post("/password/forgot", { config: { rateLimit: { max: 5, timeWindow: "15 minutes" } } }, async (request, reply) => {
+    const parsed = z.object({ email }).strict().safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: "VALIDATION_FAILED", message: "Enter the email you sign in with." } });
+    const sent = { data: { sent: true, message: "If that email has a VivaWorkbench sign-in, a reset link is on its way. Check your inbox and junk folder." } };
+    const user = await app.repository.findUserByEmail(parsed.data.email);
+    if (!user || !user.isActive) { await spendVerification(parsed.data.email); return reply.code(202).send(sent); }
+    const response = await callAuth(app, "request-password-reset", { email: parsed.data.email }, request, undefined, true);
+    if (!response.ok) request.log.error({ status: response.status }, "Password reset request failed");
+    else for (const workspace of await app.repository.listUserWorkspaces(user.id)) {
+      await app.repository.appendAudit({ organisationId: workspace.organisation.id, actorUserId: user.id, action: "password.reset_requested", entityType: "user", entityId: user.id, requestId: request.id, ipAddress: request.ip });
+    }
+    return reply.code(202).send(sent);
+  });
+
+  /** Sets the new password from a reset link. Signs the person out everywhere; they then sign in as usual (with their code, if two-step is on). */
+  app.post("/password/reset", { config: { rateLimit: { max: 10, timeWindow: "15 minutes" } } }, async (request, reply) => {
+    const parsed = z.object({ token: z.string().trim().min(10).max(200), password }).strict().safeParse(request.body);
+    if (!parsed.success) {
+      const tooShort = Boolean(parsed.error.flatten().fieldErrors.password);
+      return reply.code(400).send({ error: tooShort ? { code: "PASSWORD_TOO_SHORT", message: "Choose a password of at least 12 characters." } : { code: "RESET_LINK_INVALID", message: "This reset link isn't complete. Open it from the email again." } });
+    }
+    // Who the link belongs to, read before it is used up, for the audit trail.
+    const holder = await appAccessFor(app)?.resetLinkHolder(parsed.data.token).catch(() => undefined);
+    const response = await callAuth(app, "reset-password", { newPassword: parsed.data.password, token: parsed.data.token }, request, undefined, true);
+    if (!response.ok) return reply.code(410).send({ error: { code: "RESET_LINK_EXPIRED", message: "This reset link has expired or was already used. Ask for a new one." } });
+    if (holder) for (const workspace of await app.repository.listUserWorkspaces(holder)) {
+      await app.repository.appendAudit({ organisationId: workspace.organisation.id, actorUserId: holder, action: "password.reset", entityType: "user", entityId: holder, requestId: request.id, ipAddress: request.ip });
+    }
+    return { data: { reset: true } };
+  });
+
   /** Two-step settings: this person's own choice, and (for administrators) whether the business requires it. */
   app.get("/security", { preHandler: app.requireAuth }, async (request) => {
     const principal = request.principal!;

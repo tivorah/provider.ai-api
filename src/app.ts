@@ -18,6 +18,9 @@ import { incidentRoutes } from "./routes/incidents.js";
 import { appAccessRoutes } from "./routes/app-access.js";
 import { workerLinkRoutes } from "./routes/worker-links.js";
 import { signInMergeRoutes } from "./routes/sign-in-merge.js";
+import { clientErrorRoutes } from "./routes/client-errors.js";
+import { alertOnErrorLogs } from "./ops/alerts.js";
+import { closeAccountRoutes } from "./routes/close-account.js";
 import { myWorkRoutes } from "./routes/my-work.js";
 import { shiftClaimRoutes } from "./routes/shift-claims.js";
 import { candidateEmailRoutes } from "./routes/candidate-emails.js";
@@ -56,6 +59,8 @@ const loggerOptions = {
     req(request: { method?: string; url?: string; ip?: string }) { return { method: request.method, url: request.url?.split("?")[0], remoteAddress: request.ip }; },
   },
   redact: { paths: ["req.headers", "headers.authorization", "headers.cookie", "*.password", "*.token", "*.accessToken", "*.refreshToken"], censor: "[redacted]" },
+  // Errors are also counted for the alert email (ops/alerts.ts). The line is written as usual.
+  hooks: { logMethod(this: unknown, args: unknown[], method: (...args: unknown[]) => void, level: number) { alertOnErrorLogs(args, level); return method.apply(this, args); } },
 };
 export function buildApp(options: BuildOptions = {}) {
   const trustedProxyCidrs = (process.env.TRUST_PROXY_CIDRS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
@@ -109,6 +114,8 @@ export function buildApp(options: BuildOptions = {}) {
     api.register(appAccessRoutes);
     api.register(workerLinkRoutes);
     api.register(signInMergeRoutes);
+    api.register(closeAccountRoutes);
+    api.register(clientErrorRoutes);
     api.register(myWorkRoutes);
     api.register(shiftClaimRoutes);
     api.register(candidateEmailRoutes);

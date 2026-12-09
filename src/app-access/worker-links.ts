@@ -178,15 +178,15 @@ export function workerLinkMethods(sql: Sql) {
     /** Who joined with a link code or left, in the last 7 days, for the business's notifications. */
     async teamLinkChanges(organisationId: string): Promise<TeamLinkChanges> {
       const rows = await sql`select a.id, a.action, a.created_at, a.metadata from audit_events a
-        where a.organisation_id = ${organisationId} and a.action in ('worker_link.accepted', 'member.left') and a.created_at > now() - interval '7 days'
+        where a.organisation_id = ${organisationId} and a.action in ('worker_link.accepted', 'member.left', 'member.closed_sign_in') and a.created_at > now() - interval '7 days'
         order by a.created_at desc limit 20`;
       const name = (metadata: unknown) => String((metadata as { name?: unknown })?.name ?? "Someone");
       // One line per person: their latest join, and their latest leave.
       const seen = new Set<string>();
-      const latest = rows.filter((row) => { const key = `${row.action}:${String((row.metadata as { userId?: unknown })?.userId ?? row.id)}`; if (seen.has(key)) return false; seen.add(key); return true; });
+      const latest = rows.filter((row) => { const key = `${row.action === "member.closed_sign_in" ? "member.left" : row.action}:${String((row.metadata as { userId?: unknown })?.userId ?? row.id)}`; if (seen.has(key)) return false; seen.add(key); return true; });
       return {
         joined: latest.filter((row) => row.action === "worker_link.accepted").map((row) => ({ id: row.id as string, name: name(row.metadata), at: iso(row.created_at)! })),
-        left: latest.filter((row) => row.action === "member.left").map((row) => ({ id: row.id as string, name: name(row.metadata), at: iso(row.created_at)!, upcoming: Number((row.metadata as { upcoming?: unknown })?.upcoming ?? 0) })),
+        left: latest.filter((row) => row.action === "member.left" || row.action === "member.closed_sign_in").map((row) => ({ id: row.id as string, name: name(row.metadata), at: iso(row.created_at)!, upcoming: Number((row.metadata as { upcoming?: unknown })?.upcoming ?? 0) })),
       };
     },
     /** The business's name, reply-to address and active owners, for the emails about a worker joining or leaving. */

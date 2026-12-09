@@ -54,3 +54,14 @@ test("combining sign-ins: the code email goes to the sign-in being closed and sa
   assert.ok(done.paragraphs[0]!.includes("The password for mia.old@example.com no longer works"));
   assert.ok(done.paragraphs[1]!.includes("Harbour Care"));
 });
+
+test("forgot password: the reset email links to the web page and says what a reset does; a change is confirmed by email", async () => {
+  const { passwordResetEmail, passwordChangedEmail } = await import("../email/messages.js");
+  const reset = passwordResetEmail({ to: "ruby@example.com", firstName: "Ruby", url: "https://app.vivaworkbench.com/#/reset-password?token=abc", minutes: 60 });
+  assert.equal(reset.button?.url, "https://app.vivaworkbench.com/#/reset-password?token=abc");
+  assert.ok(reset.paragraphs.join(" ").includes("60 minutes"));
+  assert.ok(reset.paragraphs.join(" ").includes("signs you out everywhere else"));
+  assert.ok(reset.footnote?.includes("ignore this email"));
+  const changed = passwordChangedEmail({ to: "ruby@example.com", firstName: "Ruby" });
+  assert.ok(changed.footnote?.includes("If this wasn't you"));
+});

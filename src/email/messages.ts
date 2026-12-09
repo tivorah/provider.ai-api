@@ -265,3 +265,61 @@ export function mergeDoneEmail(input: { to: string[]; keepEmail: string; otherEm
     footnote: "If you did not do this, contact the businesses you work for straight away.",
   };
 }
+
+/** Forgot password: a one-time link to choose a new one. */
+export function passwordResetEmail(input: { to: string; firstName: string; url: string; minutes: number }): EmailMessage {
+  return {
+    to: [input.to],
+    subject: "Reset your VivaWorkbench password",
+    eyebrow: "Password", heading: `${input.firstName}, choose a new password`,
+    paragraphs: [
+      "Someone asked to reset the password for this VivaWorkbench sign-in. If it was you, use the button to choose a new one.",
+      `The link works once, for ${input.minutes} minutes. Choosing a new password signs you out everywhere else.`,
+    ],
+    button: { label: "Choose a new password", url: input.url },
+    footnote: "If you did not ask for this, you can ignore this email. Your password stays the same.",
+  };
+}
+
+/** After a reset: so a change the person did not make is noticed. */
+export function passwordChangedEmail(input: { to: string; firstName: string }): EmailMessage {
+  return {
+    to: [input.to],
+    subject: "Your VivaWorkbench password was changed",
+    eyebrow: "Password", heading: `${input.firstName}, your password was changed`,
+    paragraphs: ["The password for this VivaWorkbench sign-in was just changed using a reset link, and every other device was signed out."],
+    button: { label: "Sign in", url: webUrl("/") },
+    footnote: "If this wasn't you, reset your password again straight away and tell the business you work for.",
+  };
+}
+
+/** To the person, at the address they had: their sign-in is closed. */
+export function signInClosedEmail(input: { to: string; firstName: string; businesses: string[] }): EmailMessage {
+  return {
+    to: [input.to],
+    subject: "Your VivaWorkbench sign-in is closed",
+    eyebrow: "Account", heading: `${input.firstName}, your sign-in is closed`,
+    paragraphs: [
+      "Your password no longer works and you've been signed out everywhere. Your name and this email address have been removed from the sign-in.",
+      input.businesses.length ? `${input.businesses.join(", ")} keep${input.businesses.length === 1 ? "s" : ""} the shift, note and pay records it must hold by law. To see them or have them removed, contact ${input.businesses.length === 1 ? "that business" : "each business"}.` : "No business had access through this sign-in.",
+      "You can sign up again with this email at any time.",
+    ],
+    footnote: "If you didn't do this, contact the business you work for straight away.",
+  };
+}
+
+/** To a business's owners: someone closed their sign-in. */
+export function memberClosedSignInEmail(input: { to: string[]; organisation: string; name: string; upcoming: number; withdrawn: number }): EmailMessage {
+  const shifts = input.upcoming === 1 ? "1 upcoming shift" : `${input.upcoming} upcoming shifts`;
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `${input.name} closed their VivaWorkbench sign-in`,
+    eyebrow: "Workforce", heading: `${input.name} closed their sign-in`,
+    paragraphs: [
+      `${input.name} deleted their VivaWorkbench account, so they can no longer sign in to ${input.organisation}. Their Workforce record, past shifts, notes and pay are kept.`,
+      input.upcoming ? `They still have ${shifts} on the roster. Give ${input.upcoming === 1 ? "it" : "them"} to someone else.` : "They had no upcoming shifts.",
+      ...(input.withdrawn ? [`${input.withdrawn === 1 ? "A shift offer" : `${input.withdrawn} shift offers`} waiting on them ${input.withdrawn === 1 ? "was" : "were"} withdrawn.`] : []),
+    ],
+    button: { label: input.upcoming ? "Open the roster" : "Open Workforce", url: webUrl(input.upcoming ? "/#/roster" : "/#/people") },
+  };
+}
