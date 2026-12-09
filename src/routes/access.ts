@@ -3,6 +3,10 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { builtInRoleLabels, builtInRolePermissions, effectivePermissions, missingPermissions, normalisePermissions, requirePermission, unknownPermissions } from "../auth/permissions.js";
 import { permissionCatalogue, roles } from "../domain.js";
+import { appAccessFor } from "../app-access/shared.js";
+import { ACCESS_CODE_DAYS, LINK_CODE_LIFETIMES } from "../app-access/store.js";
+import { businessLinkEmail } from "../email/messages.js";
+import { emailConfigured, sendEmail } from "../email/send.js";
 import type { OrganisationMember, PermissionMap, Resource, Role, SessionPrincipal } from "../domain.js";
 
 const INVITATION_TTL_MS = 7 * 86_400_000;
@@ -42,6 +46,13 @@ const assignSchema = z.union([
 const inviteSchema = z.union([
   z.object({ email: z.string().trim().toLowerCase().email().max(254), role: z.enum(roles).refine((role) => role !== "owner", "Owners cannot be invited") }).strict(),
   z.object({ email: z.string().trim().toLowerCase().email().max(254), customRoleId: z.uuid() }).strict(),
+]);
+/** A link code: who it is for, the role they get, and a note for the list ("Our Penrith office"). */
+/** 7, 30 or 90 days, a year, or null: until it is used or cancelled. */
+const lifetime = z.union([z.literal(7), z.literal(30), z.literal(90), z.literal(365), z.null()]).default(7);
+const linkCodeSchema = z.union([
+  z.object({ email: z.string().trim().toLowerCase().email().max(254), role: z.enum(roles).refine((role) => role !== "support_worker", "Give support workers the shift app from Workforce instead"), note: z.string().trim().max(120).optional(), sendEmail: z.boolean().default(true), days: lifetime }).strict(),
+  z.object({ email: z.string().trim().toLowerCase().email().max(254), customRoleId: z.uuid(), note: z.string().trim().max(120).optional(), sendEmail: z.boolean().default(true), days: lifetime }).strict(),
 ]);
 const userParams = z.object({ userId: z.uuid() });
 const idParams = z.object({ id: z.uuid() });
@@ -224,6 +235,60 @@ export const accessRoutes: FastifyPluginAsync = async (app) => {
     if (!params.success) return notFound(reply, "Invitation");
     if (!await app.repository.revokeInvitation(request.principal!.organisation.id, params.data.id)) return notFound(reply, "Invitation");
     await audit(request, "invitation.revoked", "invitation", params.data.id);
+    return reply.code(204).send();
+  });
+
+  // ── Link codes (Settings → Linked businesses): add this business to the sign-in of someone who already uses VivaWorkbench ──
+  const links = appAccessFor(app);
+  const linksUnavailable = async (reply: FastifyReply) => (!links ? reply.code(503).send({ error: { code: "FEATURE_UNAVAILABLE", message: "Link codes need the database to be set up." } })
+    : !(await links.ready()) ? reply.code(503).send({ error: { code: "DATABASE_UPDATE_NEEDED", message: "Link codes need a database update first. Ask whoever runs your VivaWorkbench to apply it." } }) : undefined);
+
+  app.get("/access/link-codes", { preHandler: canRead }, async (request, reply) => {
+    const blocked = await linksUnavailable(reply); if (blocked) return blocked;
+    return { data: await links!.memberCodes(request.principal!.organisation.id), meta: { codeDays: ACCESS_CODE_DAYS, lifetimes: LINK_CODE_LIFETIMES, emailReady: emailConfigured() } };
+  });
+
+  /**
+   * A one-time code for an email address and a role. The same rules as an invitation: nobody grants what they do not
+   * hold, only an owner makes an owner, and only an owner or administrator makes an administrator. Unlike an
+   * invitation it is for people who already have a sign-in (an invitation refuses them), though a newcomer can use it too.
+   */
+  app.post("/access/link-codes", { preHandler: canManage, config: { rateLimit: { max: 30, timeWindow: "1 hour" } } }, async (request, reply) => {
+    const blocked = await linksUnavailable(reply); if (blocked) return blocked;
+    const parsed = linkCodeSchema.safeParse(request.body);
+    if (!parsed.success) return invalid(reply, "Check the email and role", parsed.error);
+    const actor = request.principal!;
+    const organisationId = actor.organisation.id;
+    let role: Role; let customRoleId: string | undefined; let permissions: PermissionMap; let roleName: string;
+    if ("customRoleId" in parsed.data) {
+      const custom = await app.repository.getRole(organisationId, parsed.data.customRoleId);
+      if (!custom) return notFound(reply, "Role");
+      role = custom.baseRole; customRoleId = custom.id; permissions = custom.permissions; roleName = custom.name;
+    } else {
+      role = parsed.data.role; permissions = builtInRolePermissions[role]; roleName = builtInRoleLabels[role].name;
+      if (role === "owner" && !isBuiltIn(actor, "owner")) return forbidden(reply, "OWNER_REQUIRED", "Only an owner can give someone owner access");
+      if (role === "administrator" && !isBuiltIn(actor, "owner") && !isBuiltIn(actor, "administrator")) return forbidden(reply, "ADMIN_REQUIRED", "Only an owner or administrator can give someone administrator access");
+    }
+    const missing = escalation(actor, permissions);
+    if (missing.length) return forbidden(reply, "PERMISSION_ESCALATION", `You can't grant permissions you don't hold: ${missing.join(", ")}`);
+    if (parsed.data.email === actor.email.toLowerCase()) return reply.code(409).send({ error: { code: "OWN_EMAIL", message: "That is your own sign-in, which is already in this business. To link another business to you, make the code in that business and enter it here." } });
+    if (await links!.isMember(organisationId, parsed.data.email) === "active") return reply.code(409).send({ error: { code: "ALREADY_MEMBER", message: "This email is already in this business. Change their role in Team & access." } });
+    const issued = await links!.issueMember(organisationId, { email: parsed.data.email, role, customRoleId, note: parsed.data.note || null, days: parsed.data.days }, actor.id);
+    let emailed: "sent" | "failed" | "not_set_up" | "skipped" = "skipped";
+    if (parsed.data.sendEmail) {
+      const { timeZone, contactEmail } = await links!.organisation(organisationId);
+      const outcome = await sendEmail(businessLinkEmail({ to: parsed.data.email, organisation: actor.organisation.name, from: `${actor.firstName} ${actor.lastName}`.trim() || actor.email, roleName, code: issued.code, expiresAt: issued.expiresAt, timeZone, replyTo: contactEmail }), app.log);
+      emailed = outcome.status === "sent" ? "sent" : outcome.status === "not_set_up" ? "not_set_up" : "failed";
+    }
+    await audit(request, "business_link.code_created", "access_code", issued.id, { email: parsed.data.email, role: roleName, emailed, days: parsed.data.days ?? "until used" });
+    return reply.code(201).send({ data: { id: issued.id, code: issued.code, expiresAt: issued.expiresAt, email: parsed.data.email, roleName, emailed, sentTo: emailed === "sent" ? parsed.data.email : undefined } });
+  });
+
+  app.delete("/access/link-codes/:id", { preHandler: canManage }, async (request, reply) => {
+    const blocked = await linksUnavailable(reply); if (blocked) return blocked;
+    const params = idParams.safeParse(request.params);
+    if (!params.success || !(await links!.revokeMemberCode(request.principal!.organisation.id, params.data.id))) return notFound(reply, "Code");
+    await audit(request, "business_link.code_cancelled", "access_code", params.data.id);
     return reply.code(204).send();
   });
 

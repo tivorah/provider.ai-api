@@ -8,7 +8,7 @@ import { can, effectivePermissions } from "../auth/permissions.js";
 import { buildPrincipal } from "../auth/principal.js";
 import { firstUsable, workspaceCookie } from "../auth/plugin.js";
 import { appAccessFor } from "../app-access/shared.js";
-import { AccessRefusal, looksLikeCode, maskEmail, WORKER_BUSINESS_LIMIT } from "../app-access/store.js";
+import { AccessRefusal, looksLikeCode, maskEmail, WORKER_BUSINESS_LIMIT, type Redeemed } from "../app-access/store.js";
 import { invitationTokenHash } from "./access.js";
 import { emailConfigured, sendEmail } from "../email/send.js";
 import { CODE_MINUTES, MAX_ATTEMPTS, MAX_SENDS, RESEND_SECONDS, codeMatches, newCode, seal, twoStepFor, unseal, type Challenge } from "../security/two-step.js";
@@ -358,6 +358,10 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
   const codeUnavailable = (reply: FastifyReply) => reply.code(404).send({ error: { code: "CODE_UNAVAILABLE", message: "That code is not right, or it has expired or already been used. Check it, or ask the business for a new one." } });
   const accessUnavailable = (reply: FastifyReply) => reply.code(503).send({ error: { code: "FEATURE_UNAVAILABLE", message: "Access codes need the latest database update. Ask the business to apply it." } });
   const refused = (reply: FastifyReply, error: unknown) => { if (error instanceof AccessRefusal) return reply.code(error.status).send({ error: { code: error.code, message: error.message } }); throw error; };
+  /** A worker code is recorded against their Workforce record; a link code against the code itself (it names no one on Workforce). */
+  const auditJoined = (request: FastifyRequest, joined: Redeemed, actorUserId: string, metadata: Record<string, unknown>) => app.repository.appendAudit(joined.kind === "member"
+    ? { organisationId: joined.organisationId, actorUserId, action: "business_link.joined", entityType: "access_code", entityId: joined.codeId, requestId: request.id, ipAddress: request.ip, metadata: { ...metadata, joined: joined.joined, reactivated: joined.reactivated } }
+    : { organisationId: joined.organisationId, actorUserId, action: "app_access.activated", entityType: "employee", entityId: joined.employeeId!, requestId: request.id, ipAddress: request.ip, metadata });
   /** Reply with the business the code opened: a session token for the app, cookies (and that business selected) for the web. */
   const opened = async (reply: FastifyReply, userId: string, organisationId: string, mobile: boolean, auth: Response, token: string | undefined | null, status = 200) => {
     const context = await app.repository.getPrincipal(userId, organisationId);
@@ -376,7 +380,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success || !looksLikeCode(parsed.data.code)) return codeUnavailable(reply);
     const found = await store.lookup(parsed.data.code).catch(() => undefined);
     if (!found) return codeUnavailable(reply);
-    return { data: { organisationName: found.organisationName, firstName: found.firstName, lastName: found.lastName, email: maskEmail(found.email), accountExists: found.accountExists, expiresAt: found.expiresAt } };
+    return { data: { kind: found.kind, roleName: found.roleName, organisationName: found.organisationName, firstName: found.firstName, lastName: found.lastName, email: maskEmail(found.email), accountExists: found.accountExists, expiresAt: found.expiresAt } };
   });
 
   /** First sign-in: choose a password. The sign-in uses the email the business has on file. */
@@ -396,7 +400,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     try {
       await store.createUser({ authUserId: result.user.id, email: found.email, firstName: parsed.data.firstName, lastName: parsed.data.lastName });
       const joined = await store.redeem(parsed.data.code, { id: result.user.id, email: found.email });
-      await app.repository.appendAudit({ organisationId: joined.organisationId, actorUserId: result.user.id, action: "app_access.activated", entityType: "employee", entityId: joined.employeeId, requestId: request.id, ipAddress: request.ip, metadata: { newSignIn: true, app: parsed.data.mobile } });
+      await auditJoined(request, joined, result.user.id, { newSignIn: true, app: parsed.data.mobile });
       return await opened(reply, result.user.id, joined.organisationId, parsed.data.mobile, authResponse, token, 201);
     } catch (error) {
       if (token && !(await callAuth(app, "delete-user", { password: parsed.data.password }, request, token)).ok) request.log.error({ authUserId: result.user.id }, "Could not remove auth identity after access code activation failed");
@@ -425,7 +429,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const joined = await store.redeem(parsed.data.code, { id: user.id, email: user.email });
-      await app.repository.appendAudit({ organisationId: joined.organisationId, actorUserId: user.id, action: "app_access.activated", entityType: "employee", entityId: joined.employeeId, requestId: request.id, ipAddress: request.ip, metadata: { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked, app: parsed.data.mobile } });
+      await auditJoined(request, joined, user.id, { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked, app: parsed.data.mobile });
       return await opened(reply, user.id, joined.organisationId, parsed.data.mobile, authResponse, token);
     } catch (error) {
       // Nothing changed, so the session that was just opened is closed again.
@@ -443,7 +447,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const principal = request.principal!;
     try {
       const joined = await store.redeem(parsed.data.code, { id: principal.id, email: principal.email });
-      await app.repository.appendAudit({ organisationId: joined.organisationId, actorUserId: principal.id, action: "app_access.activated", entityType: "employee", entityId: joined.employeeId, requestId: request.id, ipAddress: request.ip, metadata: { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked } });
+      await auditJoined(request, joined, principal.id, { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked });
       const context = await app.repository.getPrincipal(principal.id, joined.organisationId);
       reply.header("set-cookie", workspaceCookie(joined.organisationId));
       return { data: { ...buildPrincipal(context!.user, context!.organisation, context!.membership), alreadyMember: !joined.joined && !joined.reactivated } };

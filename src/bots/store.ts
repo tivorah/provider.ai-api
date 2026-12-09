@@ -1,7 +1,7 @@
 /** Where bots and their run history are kept. Every statement is scoped to one organisation. */
 import { createDatabaseClient } from "../db/connection.js";
 
-export const botKinds = ["shift_filler", "timesheet_chaser", "invoice_run", "overdue_followup", "note_checker", "news_watch", "roster_builder", "lead_triage", "custom"] as const;
+export const botKinds = ["shift_filler", "timesheet_chaser", "invoice_run", "overdue_followup", "note_checker", "news_watch", "roster_builder", "lead_triage", "budget_watch", "custom"] as const;
 export type BotKind = (typeof botKinds)[number];
 export const botSchedules = ["manual", "daily", "weekdays", "weekly", "fortnightly"] as const;
 export type BotSchedule = (typeof botSchedules)[number];
@@ -49,6 +49,7 @@ export const eventsFor: Record<BotKind, { allowed: readonly BotEventKey[]; prese
   news_watch: { allowed: [], preset: [] },
   roster_builder: { allowed: [], preset: [] },
   lead_triage: { allowed: [], preset: [] },
+  budget_watch: { allowed: [], preset: [] },
   custom: { allowed: botEventKeys, preset: [] },
 };
 export interface BotRun { id: string; trigger: BotTrigger; status: "ok" | "failed"; summary: string; findings: Finding[]; startedAt: string; finishedAt?: string; emailStatus?: "sent" | "failed" | "not_set_up" | "no_recipient"; emailCount?: number }
@@ -77,6 +78,7 @@ export const defaultBots: Array<{ kind: Exclude<BotKind, "custom">; name: string
   { kind: "news_watch", name: "Scout", persona: "slate", schedule: "weekly", runHour: 8 },
   { kind: "roster_builder", name: "Mason", persona: "blob:teal", schedule: "daily", runHour: 6 },
   { kind: "lead_triage", name: "Ivy", persona: "berry:violet", schedule: "weekdays", runHour: 8 },
+  { kind: "budget_watch", name: "Bea", persona: "lemon:gold", schedule: "weekly", runHour: 7 },
 ];
 
 /**

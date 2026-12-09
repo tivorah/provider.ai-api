@@ -6,6 +6,7 @@ import { z } from "zod";
 import { assistantConfigured, runAssistant } from "../ai/assistant.js";
 import { externalAiAllowed } from "../ai/policy.js";
 import { tidyKinds, tidyText } from "../ai/tidy.js";
+import { budgetsFor } from "../budgets/shared.js";
 import { rosterFor } from "../roster/shared.js";
 import { usageFor } from "../ai-usage/shared.js";
 import { isCreditsRefusal, refusalMessage } from "../ai-usage/meter.js";
@@ -84,7 +85,7 @@ export const assistantRoutes: FastifyPluginAsync = async (app) => {
     raw.on("close", () => { if (!raw.writableEnded) cancel.abort(); });
     const heartbeat = setInterval(() => { if (!raw.writableEnded && !raw.destroyed) raw.write(": keep-alive\n\n"); }, 15_000);
     try {
-      const result = await usage.run(scope, () => runAssistant(app.repository, principal, parsed.data.messages, { onEvent: send, signal: cancel.signal, roster: rosterFor(app), dashboard, screening }));
+      const result = await usage.run(scope, () => runAssistant(app.repository, principal, parsed.data.messages, { onEvent: send, signal: cancel.signal, roster: rosterFor(app), dashboard, screening, budgets: budgetsFor(app) }));
       await app.repository.appendAudit({ organisationId: principal.organisation.id, actorUserId: principal.id, action: "assistant.asked", entityType: "organisation", entityId: principal.organisation.id, requestId: request.id, ipAddress: request.ip, metadata: { proposals: result.proposals.map((proposal) => proposal.kind), streamed: true } });
       send({ type: "done", reply: result.reply, proposals: result.proposals });
     } catch (error) {
@@ -111,7 +112,7 @@ export const assistantRoutes: FastifyPluginAsync = async (app) => {
     const gate = await usage.check(scope).catch(() => ({ ok: true as const }));
     if (!gate.ok) return reply.code(402).send(creditsBlocked(gate.message));
     try {
-      const result = await usage.run(scope, () => runAssistant(app.repository, principal, parsed.data.messages, { roster: rosterFor(app), dashboard, screening }));
+      const result = await usage.run(scope, () => runAssistant(app.repository, principal, parsed.data.messages, { roster: rosterFor(app), dashboard, screening, budgets: budgetsFor(app) }));
       // Audit that the assistant was used and what it proposed — never the conversation text.
       await app.repository.appendAudit({ organisationId: principal.organisation.id, actorUserId: principal.id, action: "assistant.asked", entityType: "organisation", entityId: principal.organisation.id, requestId: request.id, ipAddress: request.ip, metadata: { proposals: result.proposals.map((proposal) => proposal.kind) } });
       return { data: result };

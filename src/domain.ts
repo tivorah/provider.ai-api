@@ -151,10 +151,10 @@ export interface FinanceSummary {
 /** Head-count by status plus the most recent people still onboarding (newest first, at most 3). */
 export interface WorkforceSummary { total: number; active: number; onboarding: number; recentOnboarding: Array<{ id: string; name: string; createdAt: string }>; }
 
-export type NotificationKind = "roster" | "finance" | "workforce" | "bots" | "incidents" | "homes" | "leads" | "tasks";
+export type NotificationKind = "roster" | "finance" | "workforce" | "bots" | "incidents" | "homes" | "leads" | "tasks" | "budgets";
 export type NotificationSeverity = "info" | "warning" | "urgent";
 export interface AppNotification {
   /** Fingerprint of the underlying facts: changes (and so becomes unread again) when the facts change. */
   id: string; kind: NotificationKind; severity: NotificationSeverity; title: string; detail: string;
-  page: "dashboard" | "roster" | "finance" | "people" | "notes" | "shifts" | "bots" | "incidents" | "homes" | "leads" | "settings"; at: string; read: boolean;
+  page: "dashboard" | "roster" | "finance" | "people" | "notes" | "shifts" | "bots" | "incidents" | "homes" | "leads" | "settings" | "budgets"; at: string; read: boolean;
 }

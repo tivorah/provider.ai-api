@@ -5,6 +5,8 @@ import type { AppNotification, FinanceSummary, Role, Shift, WorkforceSummary } f
 import { engineFor } from "../bots/engine.js";
 import { isMissingRelation } from "../http/errors.js";
 import { homesFor } from "../homes/shared.js";
+import { budgetsFor } from "../budgets/shared.js";
+import { attentionOf, type BudgetAttention } from "../budgets/store.js";
 import { leadsFor } from "../leads/shared.js";
 import { incidentsFor } from "../incidents/shared.js";
 import { rosterFor } from "../roster/shared.js";
@@ -42,7 +44,7 @@ export interface LeadFact { drafts: number; draftsAt?: string; fresh: number; fr
 /** This month's AI credits, for people who can see them: the share used and whether any bought credits remain. */
 export interface AiCreditFact { month: string; percent: number; usedUp: boolean; usingTopUps: boolean; hardStop: boolean; resetsAt: string; resetsOn: string }
 export interface AvailabilityFact { shiftId: string; workerName: string; startsAt: string; reason: string }
-export interface NotificationFacts { role: Role; permissions?: PermissionMap; shifts: Shift[]; workforce?: WorkforceSummary; finance?: FinanceSummary; notesAwaitingReview?: NoteQueueFact; notesReturnedToMe?: NoteQueueFact; offers?: OfferFact[]; bots?: BotFact[]; incidents?: IncidentFact; availability?: AvailabilityFact[]; homes?: HomeFact; leads?: LeadFact; aiCredits?: AiCreditFact; planner?: PlannerFact; }
+export interface NotificationFacts { role: Role; permissions?: PermissionMap; shifts: Shift[]; workforce?: WorkforceSummary; finance?: FinanceSummary; notesAwaitingReview?: NoteQueueFact; notesReturnedToMe?: NoteQueueFact; offers?: OfferFact[]; bots?: BotFact[]; incidents?: IncidentFact; availability?: AvailabilityFact[]; homes?: HomeFact; budgets?: BudgetAttention; leads?: LeadFact; aiCredits?: AiCreditFact; planner?: PlannerFact; }
 
 /**
  * Derives notifications from facts the caller's role may see. Pure: no I/O, so the
@@ -137,6 +139,23 @@ export function buildNotifications(facts: NotificationFacts, now = new Date()): 
     if (leads.broken) items.push({ id: `lead-sources-broken:${leads.broken}:${leads.brokenAt ?? ""}`, kind: "leads", severity: "warning", title: leads.broken === 1 ? "A lead source has stopped working" : `${leads.broken} lead sources have stopped working`, detail: "Reconnect it in Leads › Sources so enquiries keep arriving", page: "leads", at: leads.brokenAt ?? now.toISOString() });
     if (leads.aiOverLimit) items.push({ id: `lead-ai-limit:${leads.month ?? ""}`, kind: "leads", severity: "info", title: "Sage has read this month's allowance of enquiries", detail: "New enquiries are read by the rules until next month. Raise the limit in Lead settings.", page: "leads", at: now.toISOString() });
     if (leads.replies) items.push({ id: `lead-replies:${leads.replies}:${leads.repliesAt}`, kind: "leads", severity: "info", title: leads.replies === 1 ? "A lead wrote back" : `${leads.replies} leads wrote back`, detail: "Read their answer and reply", page: "leads", at: leads.repliesAt ?? now.toISOString() });
+  }
+  const budgets = facts.budgets;
+  if (budgets) {
+    const fingerprint = (list: Array<{ participantId: string }>) => list.map((item) => item.participantId.slice(0, 8)).join(",").slice(0, 120);
+    if (budgets.over.length) items.push({ id: `budgets-over:${fingerprint(budgets.over)}`, kind: "budgets", severity: "urgent",
+      title: budgets.over.length === 1 ? `${budgets.over[0]!.name}'s plan is booked past its budget` : `${budgets.over.length} plans are booked past their budget`,
+      detail: `${budgets.over.length === 1 ? budgets.over[0]!.label : names(budgets.over.map((item) => item.name))}. Cut back the booked shifts or talk to the plan manager`, page: "budgets", at: now.toISOString() });
+    if (budgets.atRisk.length) {
+      const first = budgets.atRisk[0]!;
+      const runsOut = first.runOutOn ? new Date(`${first.runOutOn}T00:00:00Z`) : undefined;
+      items.push({ id: `budgets-risk:${fingerprint(budgets.atRisk)}`, kind: "budgets", severity: "warning",
+        title: budgets.atRisk.length === 1 ? `${first.name}'s plan will run out before it ends` : `${budgets.atRisk.length} plans will run out before they end`,
+        detail: `${first.name}: ${first.label === "Whole plan" ? "the plan" : first.label}${runsOut ? ` runs out about ${calendarDate.format(runsOut)}` : " is spending too fast"}. Check the supports with them`, page: "budgets", at: now.toISOString() });
+    }
+    if (budgets.underused.length) items.push({ id: `budgets-under:${fingerprint(budgets.underused)}`, kind: "budgets", severity: "info",
+      title: budgets.underused.length === 1 ? `${budgets.underused[0]!.name} is using little of their plan` : `${budgets.underused.length} participants are using little of their plans`,
+      detail: `${names(budgets.underused.map((item) => item.name))}. Funding left unused may be lost at the plan review`, page: "budgets", at: now.toISOString() });
   }
   const homes = facts.homes;
   if (homes) {
@@ -249,6 +268,11 @@ export const notificationRoutes: FastifyPluginAsync = async (app) => {
       if (!homeStore || !can(principal, "participants", "manage")) return undefined;
       try { return await homeStore.attention(organisationId); } catch { return undefined; }
     };
+    const budgetStore = budgetsFor(app);
+    const budgetAlerts = async (): Promise<BudgetAttention | undefined> => {
+      if (!budgetStore || !(can(principal, "participants", "manage") || can(principal, "finance", "manage"))) return undefined;
+      try { return (await budgetStore.ready()) ? attentionOf(await budgetStore.current(organisationId)) : undefined; } catch { return undefined; }
+    };
     const leadEngine = leadsFor(app);
     const leadAlerts = async (): Promise<LeadFact | undefined> => {
       if (!leadEngine || !can(principal, "leads", "manage")) return undefined;
@@ -271,17 +295,17 @@ export const notificationRoutes: FastifyPluginAsync = async (app) => {
         return { ...fact, appointments: fact.appointments.filter((item) => dayKey.format(new Date(item.startsAt)) === today) };
       } catch (error) { if (isMissingRelation(error)) return undefined; throw error; }
     };
-    const [shifts, workforce, finance, readKeys, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits, planner] = await Promise.all([
+    const [shifts, workforce, finance, readKeys, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, budgets, leads, aiCredits, planner] = await Promise.all([
       can(principal, "roster", "read") ? app.repository.listShifts(organisationId, { from: new Date(now.getTime() - 2 * DAY_MS), to: new Date(now.getTime() + (worker ? 1 : 14) * DAY_MS), workerEmail: worker ? principal.email : undefined }) : Promise.resolve([] as Shift[]),
       can(principal, "workforce", "read") ? app.repository.getWorkforceSummary(organisationId) : Promise.resolve(undefined),
       can(principal, "finance", "read") ? app.repository.getFinanceSummary(organisationId) : Promise.resolve(undefined),
       app.repository.getNotificationReads(organisationId, principal.id),
       can(principal, "shift_notes", "review") ? noteQueue({ status: "submitted" }) : Promise.resolve(undefined),
       can(principal, "roster", "perform") ? noteQueue({ status: "returned", authorUserId: principal.id }) : Promise.resolve(undefined),
-      myOffers(), botAlerts(), incidentAlerts(), availabilityAlerts(), homeAlerts(), leadAlerts(), creditAlerts(), plannerAlerts(),
+      myOffers(), botAlerts(), incidentAlerts(), availabilityAlerts(), homeAlerts(), budgetAlerts(), leadAlerts(), creditAlerts(), plannerAlerts(),
     ]);
     const read = new Set(readKeys);
-    const items: AppNotification[] = buildNotifications({ role: principal.role, permissions: principal.permissions, shifts, workforce, finance, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, leads, aiCredits, planner }, now).map((item) => ({ ...item, read: read.has(item.id) }));
+    const items: AppNotification[] = buildNotifications({ role: principal.role, permissions: principal.permissions, shifts, workforce, finance, notesAwaitingReview, notesReturnedToMe, offers, bots, incidents, availability, homes, budgets, leads, aiCredits, planner }, now).map((item) => ({ ...item, read: read.has(item.id) }));
     return { data: { items, unread: items.filter((item) => !item.read).length } };
   });
 

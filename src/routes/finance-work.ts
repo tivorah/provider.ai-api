@@ -7,6 +7,8 @@ import { z } from "zod";
 import { requirePermission } from "../auth/permissions.js";
 import { MemoryRepository } from "../repositories/index.js";
 import { csv } from "../finance/money.js";
+import { budgetsFor } from "../budgets/shared.js";
+import { worstOf } from "../budgets/rules.js";
 import { createFinanceStore, FinanceRefusal, type FinanceStore } from "../finance/store.js";
 
 const id = z.string().uuid();
@@ -16,6 +18,19 @@ const money = z.coerce.number().min(0).max(100_000).transform((value) => Math.ro
 const refusalStatus: Record<string, number> = { NOT_FOUND: 404, INVALID_STATE: 409, PAYROLL_EXTERNAL: 409, NOTHING_TO_PAY: 409, PAY_RATE_MISSING: 409, PAY_RUN_EXISTS: 409, KM_RATE_MISSING: 409 };
 
 export const financeWorkRoutes: FastifyPluginAsync = async (app) => {
+  const budgetStore = budgetsFor(app);
+  /** The worst line of each active participant's current plan, when it needs attention. Never stops invoicing if it fails. */
+  const planBudgets = async (organisationId: string) => {
+    const found = new Map<string, { status: string; label: string; remaining: number; runOutOn?: string }>();
+    try {
+      if (!budgetStore || !(await budgetStore.ready())) return found;
+      for (const budget of await budgetStore.current(organisationId)) {
+        const worst = worstOf(budget);
+        if (worst.status === "over" || worst.status === "at_risk") found.set(budget.participantId, { status: worst.status, label: worst.label, remaining: worst.remaining, runOutOn: worst.runOutOn });
+      }
+    } catch (error) { app.log.warn({ reason: (error as Error).message }, "plan budgets unavailable for invoicing"); }
+    return found;
+  };
   // These features live in PostgreSQL. Without a database (tests, demo memory mode) they answer "not available".
   const store: FinanceStore | undefined = process.env.DATABASE_URL && !(app.repository instanceof MemoryRepository) ? createFinanceStore(process.env.DATABASE_URL) : undefined;
   app.addHook("onClose", async () => { await store?.close(); });
@@ -76,7 +91,9 @@ export const financeWorkRoutes: FastifyPluginAsync = async (app) => {
     if (!store) return unavailable(reply);
     const query = range.safeParse(request.query);
     if (!query.success) return invalid(reply, "Choose a valid period", query.error);
-    return { data: await store.unbilled(org(request), query.data.from, query.data.to) };
+    const [groups, budgets] = await Promise.all([store.unbilled(org(request), query.data.from, query.data.to), planBudgets(org(request))]);
+    // Each participant's plan, so an invoice that would take a plan past its budget is seen before it is raised.
+    return { data: groups.map((group) => { const budget = budgets.get(group.participantId); return budget ? { ...group, budget } : group; }) };
   });
   app.post("/finance/invoices/generate", { preHandler: manage, config: { rateLimit: { max: 30, timeWindow: "1 hour" } } }, async (request, reply) => {
     if (!store) return unavailable(reply);

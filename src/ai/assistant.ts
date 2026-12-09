@@ -17,6 +17,7 @@ import type { Repository } from "../repositories/index.js";
 import type { RosterStore } from "../roster/store.js";
 import { buildInsights, type DashboardStore } from "../dashboard/store.js";
 import type { ScreeningStore } from "../recruitment/screening-store.js";
+import type { BudgetStore } from "../budgets/store.js";
 
 export type AssistantProposal =
   | { id: string; kind: "assign_worker"; shiftId: string; employeeId: string; title: string; detail: string; reason: string }
@@ -52,7 +53,7 @@ Your name is Sage. You are an AI assistant, and you say so plainly if asked. If 
 Write in Australian English. Be brief and specific: lead with the answer, use short lists for several items, and give times in the workspace's local time. If a tool says the person's role does not permit something, tell them plainly.`;
 
 /** Tools scoped to one request: the signed-in principal and their organisation. */
-export function buildAssistantTools(repository: Repository, principal: Principal, proposals: AssistantProposal[], roster?: RosterStore, extra: { dashboard?: DashboardStore; screening?: ScreeningStore } = {}) {
+export function buildAssistantTools(repository: Repository, principal: Principal, proposals: AssistantProposal[], roster?: RosterStore, extra: { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore } = {}) {
   const organisationId = principal.organisation.id;
   const denied = (area: string) => json({ error: `This person's role (${principal.role}) cannot access ${area}.` });
   const canRoster = can(principal.role, "roster", "read");
@@ -179,6 +180,28 @@ export function buildAssistantTools(repository: Repository, principal: Principal
       },
     }),
     betaZodTool({
+      name: "get_plan_budgets",
+      eager_input_streaming: true,
+      description: "NDIS plan budgets for active participants' current plans (or one participant's): the plan's dates and total, each budget line (Core, Capacity building, Capital, or one support category) with allocated, invoiced, delivered-but-not-invoiced and booked amounts in AUD, the projected spend at plan end, the day it runs out if early, and a status (over, at_risk, underused, on_track). Use for questions about how much funding is left, who will run out, or who is under-using their plan.",
+      inputSchema: z.object({ participantId: z.string().uuid().optional().describe("One participant's id, from get_participants. Leave out for everyone.") }),
+      run: async ({ participantId }) => {
+        if (!can(principal.role, "participants", "read") && !can(principal.role, "finance", "read")) return denied("plan budgets");
+        if (!extra.budgets || !(await extra.budgets.ready())) return json({ error: "Plan budgets are not set up in this workspace yet." });
+        const shape = (budget: NonNullable<Awaited<ReturnType<BudgetStore["forParticipant"]>>>) => ({
+          participant: budget.participantName, participantId: budget.participantId, plan: { number: budget.planNumber ?? null, startsOn: budget.startsOn, endsOn: budget.endsOn, total: budget.totalBudget, management: budget.management },
+          whole: { status: budget.total.status, invoiced: budget.total.spent, notInvoicedYet: budget.total.unbilled, booked: budget.total.committed, remaining: budget.total.remaining, projectedAtEnd: budget.total.projected, runsOutOn: budget.total.runOutOn ?? null },
+          lines: budget.lines.map((line) => ({ line: line.label, status: line.status, allocated: line.allocated, invoiced: line.spent, notInvoicedYet: line.unbilled, booked: line.committed, remaining: line.remaining, projectedAtEnd: line.projected, runsOutOn: line.runOutOn ?? null })),
+          linesSet: budget.linesSet, notMatchedToALine: budget.outside, shiftsWithoutAPrice: budget.unpriced,
+        });
+        if (participantId) {
+          const budget = await extra.budgets.forParticipant(organisationId, participantId);
+          return budget ? json(shape(budget)) : json({ error: "That participant has no plan on file." });
+        }
+        const all = await extra.budgets.current(organisationId);
+        return json({ count: all.length, today: all[0]?.today ?? null, plans: all.map(shape).slice(0, 80) });
+      },
+    }),
+    betaZodTool({
       name: "get_finance_summary",
       eager_input_streaming: true,
       description: "Invoices (participant, payer, service period, amount in AUD, status) and the current pay period's payroll lines (worker, hours, gross, net, status). Use for questions about unpaid claims, draft invoices or payroll awaiting review.",
@@ -288,7 +311,7 @@ export type AssistantEvent =
   | { type: "restart" }
   | { type: "proposal"; proposal: AssistantProposal };
 
-export interface AssistantRunOptions { dashboard?: DashboardStore; screening?: ScreeningStore; client?: Anthropic; onEvent?: (event: AssistantEvent) => void; signal?: AbortSignal; /** Matching rules (availability, leave, continuity), when there is a database. */ roster?: RosterStore }
+export interface AssistantRunOptions { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore; client?: Anthropic; onEvent?: (event: AssistantEvent) => void; signal?: AbortSignal; /** Matching rules (availability, leave, continuity), when there is a database. */ roster?: RosterStore }
 
 let sharedClient: Anthropic | undefined;
 
@@ -321,7 +344,7 @@ export async function runAssistant(repository: Repository, principal: Principal,
     ...(model.startsWith("claude-haiku") ? {} : { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }),
     cache_control: { type: "ephemeral" },
     system: SYSTEM,
-    tools: buildAssistantTools(repository, principal, proposals, options.roster, { dashboard: options.dashboard, screening: options.screening }),
+    tools: buildAssistantTools(repository, principal, proposals, options.roster, { dashboard: options.dashboard, screening: options.screening, budgets: options.budgets }),
     messages,
   }, { signal: options.signal });
 

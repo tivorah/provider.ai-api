@@ -6,6 +6,10 @@
  * they already have one (because they work for another business too) the business is added to it. Either way they become
  * a support worker in that business and its shifts appear in the app, with a switcher to move between businesses.
  *
+ * Link codes (Settings → Linked businesses) use the same table and the same code box: a business makes one for an email
+ * address and a role, and the person with that email adds the business to their sign-in. That is how someone who runs or
+ * manages two businesses opens both with one sign-in. The 4-business limit is for shift work only.
+ *
  * Codes: 10 characters from an alphabet without look-alikes (0/O, 1/I/L), shown as XXXX-XXXX-XX. Only an HMAC of the code
  * is stored. A code works once, for 7 days, and a new code replaces the last one for that person.
  */
@@ -14,6 +18,9 @@ import type postgres from "postgres";
 import { createDatabaseClient } from "../db/connection.js";
 
 export const ACCESS_CODE_DAYS = 7;
+/** How long a link code can last, in days. Null: until it is used or cancelled. */
+export const LINK_CODE_LIFETIMES = [7, 30, 90, 365, null] as const;
+export type LinkCodeLifetime = (typeof LINK_CODE_LIFETIMES)[number];
 /** How many businesses one person can work shifts for under a single sign-in. */
 export const WORKER_BUSINESS_LIMIT = 4;
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -39,10 +46,17 @@ export interface AppAccess {
   code?: { createdAt: string; expiresAt: string };
 }
 
+export type CodeKind = "worker" | "member";
+export interface CodeLookup { codeId: string; kind: CodeKind; organisationId: string; organisationName: string; employeeId?: string; firstName: string; lastName: string; email: string; /** Absent when the code lasts until it is used. */ expiresAt?: string; accountExists: boolean; roleName: string }
+export interface Redeemed { kind: CodeKind; organisationId: string; codeId: string; employeeId?: string; joined: boolean; reactivated: boolean; relinked: boolean; roleChanged: boolean }
+export interface MemberCode { id: string; email: string; role: string; roleName: string; note?: string; createdAt: string; /** Absent when the code lasts until it is used or cancelled. */ expiresAt?: string; madeBy?: string; usedBy?: string; usedAt?: string; state: "waiting" | "used" | "cancelled" | "expired" }
+const roleLabels: Record<string, string> = { owner: "Owner", administrator: "Administrator", hr_manager: "HR manager", roster_coordinator: "Roster coordinator", compliance_manager: "Compliance manager", finance_officer: "Finance officer", support_worker: "Support worker", auditor: "Auditor" };
+const roleLabel = (role: string) => roleLabels[role] ?? role;
+
 export function createAppAccessStore(databaseUrl: string) {
   const sql = createDatabaseClient(databaseUrl, 3);
   const iso = (value: unknown) => (value ? new Date(value as string | Date).toISOString() : undefined);
-  const usableCode = (db: typeof sql | postgres.TransactionSql<Record<string, never>>) => db`c.used_at is null and c.revoked_at is null and c.expires_at > now()`;
+  const usableCode = (db: typeof sql | postgres.TransactionSql<Record<string, never>>) => db`c.used_at is null and c.revoked_at is null and (c.expires_at is null or c.expires_at > now())`;
 
   /** The member (if any) whose sign-in is this employee's email, in the same business. */
   const accountFor = async (organisationId: string, email: string) => {
@@ -98,16 +112,21 @@ export function createAppAccessStore(databaseUrl: string) {
       return (await sql`update worker_access_codes c set revoked_at = now() where c.organisation_id = ${organisationId} and c.employee_id = ${employeeId} and ${usableCode(sql)} returning c.id`).length;
     },
 
-    /** What a code is for, if it can still be used. */
-    async lookup(code: string) {
+    /** What a code is for, if it can still be used. A member code names no Workforce record, only the email it is for and the role it gives. */
+    async lookup(code: string): Promise<CodeLookup | undefined> {
       if (!looksLikeCode(code)) return undefined;
-      const [row] = await sql`select c.id, c.organisation_id, c.employee_id, c.expires_at, o.name as organisation_name, e.first_name, e.last_name, e.email, e.status as employee_status
-        from worker_access_codes c join organisations o on o.id = c.organisation_id join employees e on e.id = c.employee_id
+      const [row] = await sql`select c.id, c.kind, c.organisation_id, c.employee_id, c.expires_at, c.email as code_email, c.role, o.name as organisation_name,
+          e.first_name, e.last_name, e.email, e.status as employee_status, r.name as custom_role_name
+        from worker_access_codes c join organisations o on o.id = c.organisation_id left join employees e on e.id = c.employee_id left join organisation_roles r on r.id = c.custom_role_id
         where c.code_hash = ${hashCode(code)} and ${usableCode(sql)}`;
-      if (!row || row.employee_status === "terminated") return undefined;
-      const [account] = await sql`select id from users where lower(email) = lower(${row.email as string}) and is_active`;
-      return { codeId: row.id as string, organisationId: row.organisation_id as string, organisationName: row.organisation_name as string, employeeId: row.employee_id as string,
-        firstName: row.first_name as string, lastName: row.last_name as string, email: row.email as string, expiresAt: iso(row.expires_at)!, accountExists: Boolean(account) };
+      if (!row) return undefined;
+      const kind = (row.kind as CodeKind) ?? "worker";
+      if (kind === "worker" && (!row.employee_id || row.employee_status === "terminated")) return undefined;
+      const email = (kind === "member" ? row.code_email : row.email) as string;
+      const [account] = await sql`select id, first_name, last_name from users where lower(email) = lower(${email}) and is_active`;
+      return { codeId: row.id as string, kind, organisationId: row.organisation_id as string, organisationName: row.organisation_name as string, employeeId: (row.employee_id as string) ?? undefined,
+        firstName: (kind === "member" ? account?.first_name : row.first_name) as string ?? "", lastName: (kind === "member" ? account?.last_name : row.last_name) as string ?? "", email, expiresAt: iso(row.expires_at), accountExists: Boolean(account),
+        roleName: kind === "member" ? ((row.custom_role_name as string) || roleLabel(row.role as string)) : roleLabel("support_worker") };
     },
 
     /** A new person's own record, linked to the sign-in the auth service just created. */
@@ -116,22 +135,34 @@ export function createAppAccessStore(databaseUrl: string) {
     },
 
     /**
-     * Use a code: the business is added to this sign-in as a support worker, and the code is spent. Everything happens
-     * together or not at all. If the business had this person's email differently, its record is updated to the sign-in's
-     * email (that is how their shifts find them), unless someone else in the business already has that email.
+     * Use a code. A worker code adds the business as a support worker; a member code adds it with the role on the code,
+     * and only for the sign-in with the email the code was made for. Everything happens together or not at all. If the
+     * business had a worker's email differently, its record is updated to the sign-in's email (that is how their shifts
+     * find them), unless someone else in the business already has that email.
      */
-    async redeem(code: string, user: { id: string; email: string }) {
+    async redeem(code: string, user: { id: string; email: string }): Promise<Redeemed> {
       return sql.begin(async (tx) => {
-        const [found] = await tx`select c.id, c.organisation_id, c.employee_id from worker_access_codes c where c.code_hash = ${hashCode(code)} and ${usableCode(tx)} for update`;
+        const [found] = await tx`select c.id, c.kind, c.organisation_id, c.employee_id, c.email, c.role, c.custom_role_id from worker_access_codes c where c.code_hash = ${hashCode(code)} and ${usableCode(tx)} for update`;
         if (!found) throw new AccessRefusal("CODE_UNAVAILABLE", "That code has expired, been replaced or already been used. Ask the business for a new one.", 404);
         const organisationId = found.organisation_id as string;
+        const [existing] = await tx`select id, status, role from memberships where organisation_id = ${organisationId} and user_id = ${user.id}`;
+
+        if (found.kind === "member") {
+          if ((found.email as string).toLowerCase() !== user.email.toLowerCase()) throw new AccessRefusal("EMAIL_MISMATCH", `This code is for ${maskEmail(found.email as string)}. Sign in with that email to use it, or ask the business for a code for ${maskEmail(user.email)}.`, 403);
+          let roleChanged = false;
+          if (!existing) await tx`insert into memberships (organisation_id, user_id, role, custom_role_id) values (${organisationId}, ${user.id}, ${found.role}, ${found.custom_role_id})`;
+          else if (existing.status !== "active") { await tx`update memberships set status = 'active', role = ${found.role}, custom_role_id = ${found.custom_role_id}, updated_at = now() where id = ${existing.id}`; roleChanged = true; }
+          // Already in the business and active: the code is spent, but their access is left as it is (it is changed in Team & access).
+          await tx`update worker_access_codes set used_at = now(), used_by = ${user.id} where id = ${found.id}`;
+          return { kind: "member", organisationId, codeId: found.id as string, joined: !existing, reactivated: Boolean(existing && existing.status !== "active"), relinked: false, roleChanged };
+        }
+
         const [employee] = await tx`select id, email, status from employees where id = ${found.employee_id} for update`;
         if (!employee || employee.status === "terminated") throw new AccessRefusal("CODE_UNAVAILABLE", "That code is no longer valid. Ask the business for a new one.", 404);
-        const [existing] = await tx`select id, status from memberships where organisation_id = ${organisationId} and user_id = ${user.id}`;
         if (!existing) {
           const [{ count }] = await tx`select count(*)::int as count from memberships m left join organisation_roles r on r.id = m.custom_role_id
             where m.user_id = ${user.id} and m.status = 'active' and (m.role = 'support_worker' or r.base_role = 'support_worker')` as unknown as [{ count: number }];
-          if (count >= WORKER_BUSINESS_LIMIT) throw new AccessRefusal("BUSINESS_LIMIT", `You already work for ${WORKER_BUSINESS_LIMIT} businesses with this sign-in, which is the most one sign-in can hold. Ask one of them to switch off your access first, or use a different email for this business.`);
+          if (count >= WORKER_BUSINESS_LIMIT) throw new AccessRefusal("BUSINESS_LIMIT", `You already work shifts for ${WORKER_BUSINESS_LIMIT} businesses with this sign-in, which is the most one sign-in can hold. Ask one of them to switch off your access first, or use a different email for this business.`);
           await tx`insert into memberships (organisation_id, user_id, role) values (${organisationId}, ${user.id}, 'support_worker')`;
         } else if (existing.status !== "active") {
           // The business sent a new code, so it wants this person back in.
@@ -145,8 +176,52 @@ export function createAppAccessStore(databaseUrl: string) {
           relinked = true;
         }
         await tx`update worker_access_codes set used_at = now(), used_by = ${user.id} where id = ${found.id}`;
-        return { organisationId, employeeId: employee.id as string, joined: !existing, reactivated: Boolean(existing && existing.status !== "active"), relinked };
+        return { kind: "worker", organisationId, codeId: found.id as string, employeeId: employee.id as string, joined: !existing, reactivated: Boolean(existing && existing.status !== "active"), relinked, roleChanged: false };
       });
+    },
+
+    /**
+     * Link codes made in Settings → Linked businesses: still waiting to be used, plus those used or cancelled in the last
+     * 30 days, newest first.
+     */
+    async memberCodes(organisationId: string): Promise<MemberCode[]> {
+      const rows = await sql`select c.id, c.email, c.role, c.note, c.created_at, c.expires_at, c.used_at, c.revoked_at, r.name as custom_role_name,
+          nullif(trim(coalesce(maker.first_name, '') || ' ' || coalesce(maker.last_name, '')), '') as made_by,
+          nullif(trim(coalesce(used.first_name, '') || ' ' || coalesce(used.last_name, '')), '') as used_by
+        from worker_access_codes c left join organisation_roles r on r.id = c.custom_role_id left join users maker on maker.id = c.created_by left join users used on used.id = c.used_by
+        where c.organisation_id = ${organisationId} and c.kind = 'member'
+          and (${usableCode(sql)} or coalesce(c.used_at, c.revoked_at, c.expires_at, c.created_at) > now() - interval '30 days')
+        order by c.created_at desc limit 50`;
+      return rows.map((row) => ({
+        id: row.id as string, email: row.email as string, roleName: (row.custom_role_name as string) || roleLabel(row.role as string), role: row.role as string, note: (row.note as string) ?? undefined,
+        createdAt: iso(row.created_at)!, expiresAt: iso(row.expires_at), madeBy: (row.made_by as string) ?? undefined, usedBy: (row.used_by as string) ?? undefined, usedAt: iso(row.used_at),
+        state: row.used_at ? "used" : row.revoked_at ? "cancelled" : row.expires_at && new Date(row.expires_at as string) <= new Date() ? "expired" : "waiting",
+      }));
+    },
+
+    /** A new link code for an email address. An earlier unused code for the same email stops working. The plain code is returned once and never stored. */
+    async issueMember(organisationId: string, input: { email: string; role: string; customRoleId?: string | null; note?: string | null; days: LinkCodeLifetime }, actorId: string) {
+      return sql.begin(async (tx) => {
+        await tx`select id from organisations where id = ${organisationId} for update`;
+        await tx`update worker_access_codes c set revoked_at = now() where c.organisation_id = ${organisationId} and c.kind = 'member' and lower(c.email) = lower(${input.email}) and ${usableCode(tx)}`;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const code = newCode();
+          const [row] = await tx`insert into worker_access_codes (organisation_id, kind, email, role, custom_role_id, note, code_hash, expires_at, created_by)
+            values (${organisationId}, 'member', ${input.email.toLowerCase()}, ${input.role}, ${input.customRoleId ?? null}, ${input.note ?? null}, ${hashCode(code)}, ${input.days === null ? null : new Date(Date.now() + input.days * 86_400_000)}, ${actorId})
+            on conflict (code_hash) do nothing returning id, expires_at`;
+          if (row) return { id: row.id as string, code: formatCode(code), expiresAt: iso(row.expires_at) };
+        }
+        throw new Error("ACCESS_CODE_COLLISION");
+      });
+    },
+    /** Cancel a link code that has not been used. False when there is no such waiting code. */
+    async revokeMemberCode(organisationId: string, id: string) {
+      return (await sql`update worker_access_codes c set revoked_at = now() where c.organisation_id = ${organisationId} and c.id = ${id} and c.kind = 'member' and ${usableCode(sql)} returning c.id`).length > 0;
+    },
+    /** Whether this email already belongs to an active member of the business. */
+    async isMember(organisationId: string, email: string) {
+      const [row] = await sql`select m.status from memberships m join users u on u.id = m.user_id where m.organisation_id = ${organisationId} and lower(u.email) = lower(${email})`;
+      return row ? (row.status as string) : undefined;
     },
 
     /** The business's time zone and reply-to address, for the email that carries a code. */

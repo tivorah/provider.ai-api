@@ -21,6 +21,8 @@ import type { Bot, BotStore, Finding, OfferAnswer } from "./store.js";
 import { rankWorkers, type MatchCandidate } from "../roster/matching.js";
 import type { RosterStore } from "../roster/store.js";
 import type { LeadEngine } from "../leads/engine.js";
+import type { BudgetStore } from "../budgets/store.js";
+import { attentionOf, reviewTitle } from "../budgets/store.js";
 import { randomUUID } from "node:crypto";
 import type { AiFeature } from "../ai-usage/config.js";
 import { isCreditsRefusal, onBedrock, refusalMessage, type AiScope } from "../ai-usage/meter.js";
@@ -29,7 +31,7 @@ import type { GateResult } from "../ai-usage/logic.js";
 export interface BotUsage { check(scope: AiScope): Promise<GateResult>; run<T>(scope: AiScope, work: () => Promise<T>): Promise<T> }
 
 export interface BotResult { status: "ok" | "failed"; summary: string; findings: Finding[]; /** Shifts this run left without a worker, for the open-shift bot. */ opened?: number }
-export interface Dependencies { /** AI credits: each run's AI calls are checked and counted against the business. */ usage?: BotUsage; repository: Repository; finance?: FinanceStore; bots: BotStore; roster?: RosterStore; leads?: LeadEngine; send: (message: EmailMessage) => Promise<EmailOutcome>; emailReady: boolean; log?: { info(details: object, text: string): void } }
+export interface Dependencies { /** AI credits: each run's AI calls are checked and counted against the business. */ usage?: BotUsage; repository: Repository; finance?: FinanceStore; bots: BotStore; roster?: RosterStore; leads?: LeadEngine; budgets?: BudgetStore; send: (message: EmailMessage) => Promise<EmailOutcome>; emailReady: boolean; log?: { info(details: object, text: string): void } }
 /** What narrowed this run: answers to offers, one submitted note, or the event that started it. */
 export interface RunOptions { answers?: OfferAnswer[]; noteId?: string; event?: string }
 
@@ -388,13 +390,13 @@ async function buildRoster({ roster, bots }: Dependencies, bot: Bot): Promise<Bo
 }
 
 /** A custom bot: its prompt goes to Sage, with the permissions of the person who made the bot. Sage can only suggest. */
-async function runPrompt({ repository, roster }: Dependencies, bot: Bot, options: RunOptions): Promise<BotResult> {
+async function runPrompt({ repository, roster, budgets }: Dependencies, bot: Bot, options: RunOptions): Promise<BotResult> {
   if (!assistantConfigured()) return { status: "failed", summary: "Custom bots need Sage to be switched on for this workspace.", findings: [] };
   const owner = bot.createdBy ? await repository.getPrincipal(bot.createdBy, bot.organisationId) : undefined;
   if (!owner || owner.membership.status === "suspended") return { status: "failed", summary: "The person who created this bot no longer has access, so it cannot run. Create it again from your own account.", findings: [] };
   const principal = buildPrincipal(owner.user, owner.organisation, owner.membership);
   const why = options.event ? ` This run started because this just happened: ${options.event}.` : "";
-  const result = await runAssistant(repository, principal, [{ role: "user", content: `${bot.prompt}\n\nYou are running as a bot called ${bot.name}, with nobody watching live.${why} Look things up, then report in a few short sentences, most important first. If nothing needs attention, say so in one sentence.` }], { roster });
+  const result = await runAssistant(repository, principal, [{ role: "user", content: `${bot.prompt}\n\nYou are running as a bot called ${bot.name}, with nobody watching live.${why} Look things up, then report in a few short sentences, most important first. If nothing needs attention, say so in one sentence.` }], { roster, budgets });
   return { status: "ok", summary: result.reply.slice(0, 1500), findings: result.proposals.map((proposal): Finding => ({ title: proposal.title, detail: `${proposal.detail}. ${proposal.reason} Open Sage to apply it.`, page: "roster", tone: "info" })) };
 }
 
@@ -409,8 +411,54 @@ async function chaseLeads({ leads }: Dependencies, bot: Bot): Promise<BotResult>
   return leads.roundUp(bot.organisationId, bot.mode === "act");
 }
 
+/** A budget review task left open this long goes to a person to chase. */
+const REVIEW_STALE_DAYS = 14;
+const shortDay = new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
+
+/**
+ * Bea. Every active participant's current plan: booked past its budget, spending fast enough to run out before
+ * the plan ends, or hardly used. When set to act, a review task is put on the planner for whoever switched the bot
+ * on (one per participant while it is open). A task left open for two weeks is handed back to a person to chase.
+ */
+async function watchBudgets({ budgets }: Dependencies, bot: Bot): Promise<BotResult> {
+  if (!budgets) return { status: "ok", summary: "Plan budgets are not set up yet, so there was nothing to check.", findings: [] };
+  if (!(await budgets.ready())) return { status: "failed", summary: "This bot needs the latest database update before it can run.", findings: [] };
+  const all = await budgets.current(bot.organisationId);
+  if (!all.length) return { status: "ok", summary: "No active participant has a current plan on file.", findings: [] };
+  const { over, atRisk, underused } = attentionOf(all);
+  const cases = [
+    ...over.map((item) => ({ ...item, why: "over" as const, says: `${item.label === "Whole plan" ? "the plan" : item.label} is booked past its budget`, dueIn: 2 })),
+    ...atRisk.map((item) => ({ ...item, why: "at_risk" as const, says: `${item.label === "Whole plan" ? "the plan" : item.label} ${item.runOutOn ? `runs out about ${shortDay.format(new Date(`${item.runOutOn}T00:00:00Z`))}` : "is spending too fast"}`, dueIn: 5 })),
+    ...underused.map((item) => ({ ...item, why: "underused" as const, label: "Whole plan", runOutOn: undefined, says: "very little of the plan has been used", dueIn: 14 })),
+  ];
+  if (!cases.length) return { status: "ok", summary: `All ${plural(all.length, "current plan")} are on track.`, findings: [] };
+  const counts = sentences([over.length ? `${plural(over.length, "plan")} booked past budget.` : "", atRisk.length ? `${plural(atRisk.length, "plan")} will run out early.` : "", underused.length ? `${plural(underused.length, "plan")} hardly used.` : ""]);
+  const tone = (why: string) => (why === "underused" ? "info" as const : "warning" as const);
+  if (bot.mode !== "act") return { status: "ok", summary: counts, findings: cases.map((item): Finding => ({ title: item.name, detail: `${sentence(item.says)}.`, brief: `${item.name}: ${item.says}`, page: "budgets", tone: tone(item.why) })) };
+
+  const open = await budgets.openReviews(bot.organisationId, cases.map((item) => item.participantId));
+  const findings: Finding[] = [];
+  let made = 0;
+  for (const item of cases) {
+    const existing = open.get(item.participantId);
+    if (existing) {
+      const age = Math.floor((Date.now() - new Date(existing.createdAt).getTime()) / DAY);
+      if (age >= REVIEW_STALE_DAYS && item.why !== "underused") findings.push({ title: item.name, detail: `${sentence(item.says)}. The review task has been open ${plural(age, "day")}${existing.assignee ? ` with ${existing.assignee}` : ""}: call the plan manager or the participant.`, brief: `${item.name}: review open ${plural(age, "day")}, still ${item.says}`, page: "budgets", tone: "warning" });
+      continue;
+    }
+    const dueOn = isoDay(new Date(Date.now() + item.dueIn * DAY));
+    await budgets.addReview(bot.organisationId, { participantId: item.participantId, title: reviewTitle(item.name, item.why), dueOn, assigneeId: bot.createdBy, createdBy: bot.createdBy, createdByName: bot.name,
+      notes: item.why === "underused" ? `${bot.name} found that very little of ${item.name}'s plan has been used. Check whether they are getting the supports they are funded for; unused funding may be lost at the plan review.`
+        : `${bot.name} found that ${item.label.toLowerCase() === "whole plan" ? "the whole plan" : item.label} ${item.why === "over" ? "has more booked than the money left" : "is being spent fast enough to run out before the plan ends"}. Open Plan budgets to see the figures, then adjust the roster or talk to the plan manager.` });
+    made += 1;
+    findings.push({ title: item.name, detail: `${sentence(item.says)}. Review task added, due ${shortDay.format(new Date(`${dueOn}T00:00:00Z`))}.`, brief: `${item.name}: ${item.says}; review task added`, page: "budgets", tone: "done" });
+  }
+  return { status: "ok", summary: sentences([counts, made ? `Added ${plural(made, "review task")} to the planner.` : "Review tasks are already open for each of them."]), findings };
+}
+const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
 export async function runBot(dependencies: Dependencies, bot: Bot, options: RunOptions = {}): Promise<BotResult> {
-  const work = { shift_filler: fillOpenShifts, timesheet_chaser: chaseTimesheets, invoice_run: runInvoices, overdue_followup: followUpOverdue, note_checker: checkNotes, news_watch: watchNews, roster_builder: buildRoster, lead_triage: chaseLeads, custom: runPrompt }[bot.kind];
+  const work = { shift_filler: fillOpenShifts, timesheet_chaser: chaseTimesheets, invoice_run: runInvoices, overdue_followup: followUpOverdue, note_checker: checkNotes, news_watch: watchNews, roster_builder: buildRoster, lead_triage: chaseLeads, budget_watch: watchBudgets, custom: runPrompt }[bot.kind];
   const feature: AiFeature = bot.kind === "news_watch" ? "news" : bot.kind === "lead_triage" ? "leads" : "bots";
   const scope = { organisationId: bot.organisationId, feature, botId: bot.id, runId: randomUUID() };
   // Bots that need AI to do anything stop politely when the business has paused AI or used its credits.
