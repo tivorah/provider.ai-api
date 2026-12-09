@@ -1,7 +1,7 @@
 /** Where bots and their run history are kept. Every statement is scoped to one organisation. */
 import { createDatabaseClient } from "../db/connection.js";
 
-export const botKinds = ["shift_filler", "timesheet_chaser", "invoice_run", "overdue_followup", "note_checker", "news_watch", "roster_builder", "lead_triage", "budget_watch", "custom"] as const;
+export const botKinds = ["shift_filler", "timesheet_chaser", "invoice_run", "overdue_followup", "note_checker", "news_watch", "roster_builder", "lead_triage", "budget_watch", "policy_watch", "custom"] as const;
 export type BotKind = (typeof botKinds)[number];
 export const botSchedules = ["manual", "daily", "weekdays", "weekly", "fortnightly"] as const;
 export type BotSchedule = (typeof botSchedules)[number];
@@ -50,6 +50,7 @@ export const eventsFor: Record<BotKind, { allowed: readonly BotEventKey[]; prese
   roster_builder: { allowed: [], preset: [] },
   lead_triage: { allowed: [], preset: [] },
   budget_watch: { allowed: [], preset: [] },
+  policy_watch: { allowed: [], preset: [] },
   custom: { allowed: botEventKeys, preset: [] },
 };
 export interface BotRun { id: string; trigger: BotTrigger; status: "ok" | "failed"; summary: string; findings: Finding[]; startedAt: string; finishedAt?: string; emailStatus?: "sent" | "failed" | "not_set_up" | "no_recipient"; emailCount?: number }
@@ -79,6 +80,7 @@ export const defaultBots: Array<{ kind: Exclude<BotKind, "custom">; name: string
   { kind: "roster_builder", name: "Mason", persona: "blob:teal", schedule: "daily", runHour: 6 },
   { kind: "lead_triage", name: "Ivy", persona: "berry:violet", schedule: "weekdays", runHour: 8 },
   { kind: "budget_watch", name: "Bea", persona: "lemon:gold", schedule: "weekly", runHour: 7 },
+  { kind: "policy_watch", name: "Dot", persona: "pear:blue", schedule: "weekly", runHour: 9 },
 ];
 
 /**
@@ -189,7 +191,7 @@ export function createBotStore(databaseUrl: string) {
     /** Workers who can sign in (their email belongs to an active member), so an offer can actually reach them. */
     async workersWhoCanSignIn(organisationId: string): Promise<Map<string, string>> {
       const rows = await sql`select e.id, e.email from employees e where e.organisation_id = ${organisationId}
-        and exists (select 1 from memberships m join users u on u.id = m.user_id where m.organisation_id = e.organisation_id and m.status = 'active' and u.is_active and lower(u.email) = lower(e.email))`;
+        and exists (select 1 from memberships m join users u on u.id = m.user_id where m.organisation_id = e.organisation_id and m.status = 'active' and u.is_active and lower(u.email) = employee_sign_in_email(e.user_id, e.email))`;
       return new Map(rows.map((row) => [row.id as string, row.email as string]));
     },
     /** Every offer ever made for these shifts, newest first: who is being waited on and who has already said no. */
@@ -204,7 +206,7 @@ export function createBotStore(databaseUrl: string) {
     async offerContact(organisationId: string, offerId: string) {
       const [row] = await sql`select e.email, e.first_name, s.starts_at, s.ends_at, o.expires_at, o.status from shift_offers o join employees e on e.id = o.employee_id join shifts s on s.id = o.shift_id
         where o.organisation_id = ${organisationId} and o.id = ${offerId}
-          and exists (select 1 from memberships m join users u on u.id = m.user_id where m.organisation_id = o.organisation_id and m.status = 'active' and u.is_active and lower(u.email) = lower(e.email))`;
+          and exists (select 1 from memberships m join users u on u.id = m.user_id where m.organisation_id = o.organisation_id and m.status = 'active' and u.is_active and lower(u.email) = employee_sign_in_email(e.user_id, e.email))`;
       return row ? { email: row.email as string, firstName: row.first_name as string, startsAt: stamp(row.starts_at)!, endsAt: stamp(row.ends_at)!, expiresAt: stamp(row.expires_at)!, status: row.status as string } : undefined;
     },
     /**

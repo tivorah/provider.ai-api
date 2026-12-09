@@ -38,7 +38,7 @@ export const myWorkRoutes: FastifyPluginAsync = async (app) => {
   };
   const me = async (organisationId: string, email: string) => {
     const [row] = await sql!`select e.id, e.first_name, e.last_name, e.job_title, coalesce(ep.hourly_rate, 0) as hourly_rate, coalesce(nullif(ep.classification, ''), e.job_title) as classification
-      from employees e left join employee_pay ep on ep.employee_id = e.id where e.organisation_id = ${organisationId} and lower(e.email) = lower(${email}) limit 1`;
+      from employees e left join employee_pay ep on ep.employee_id = e.id where e.organisation_id = ${organisationId} and employee_sign_in_email(e.user_id, e.email) = lower(${email}) order by e.user_id is null limit 1`;
     return row ? { id: row.id as string, name: `${row.first_name} ${row.last_name}`, jobTitle: row.job_title as string, hourlyRate: Number(row.hourly_rate), classification: row.classification as string } : undefined;
   };
   const state = (row: Record<string, unknown>, todayIs: string): TimesheetState =>
@@ -175,7 +175,7 @@ export const myWorkRoutes: FastifyPluginAsync = async (app) => {
     if (!params.success) return notFound();
     const [shift] = await sql`select s.id, s.participant_id, s.starts_at, s.ends_at, s.location, s.notes, p.first_name, p.last_name, p.preferred_name, p.phone, p.critical_alerts, p.communication_preferences
       from shifts s join employees e on e.id = s.employee_id join participants p on p.id = s.participant_id
-      where s.organisation_id = ${principal.organisation.id} and s.id = ${params.data.shiftId} and lower(e.email) = lower(${principal.email}) and s.status <> 'cancelled'
+      where s.organisation_id = ${principal.organisation.id} and s.id = ${params.data.shiftId} and employee_sign_in_email(e.user_id, e.email) = lower(${principal.email}) and s.status <> 'cancelled'
         and s.starts_at <= now() + interval '14 days' and s.ends_at >= now() - interval '2 days'`;
     if (!shift) return notFound();
     const [contact] = await sql`select name, relationship, phone from participant_representatives where organisation_id = ${principal.organisation.id} and participant_id = ${shift.participant_id} order by is_primary desc, created_at limit 1`;

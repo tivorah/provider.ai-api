@@ -18,6 +18,7 @@ import type { RosterStore } from "../roster/store.js";
 import { buildInsights, type DashboardStore } from "../dashboard/store.js";
 import type { ScreeningStore } from "../recruitment/screening-store.js";
 import type { BudgetStore } from "../budgets/store.js";
+import type { DocumentStore } from "../documents/store.js";
 
 export type AssistantProposal =
   | { id: string; kind: "assign_worker"; shiftId: string; employeeId: string; title: string; detail: string; reason: string }
@@ -53,7 +54,7 @@ Your name is Sage. You are an AI assistant, and you say so plainly if asked. If 
 Write in Australian English. Be brief and specific: lead with the answer, use short lists for several items, and give times in the workspace's local time. If a tool says the person's role does not permit something, tell them plainly.`;
 
 /** Tools scoped to one request: the signed-in principal and their organisation. */
-export function buildAssistantTools(repository: Repository, principal: Principal, proposals: AssistantProposal[], roster?: RosterStore, extra: { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore } = {}) {
+export function buildAssistantTools(repository: Repository, principal: Principal, proposals: AssistantProposal[], roster?: RosterStore, extra: { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore; documents?: DocumentStore } = {}) {
   const organisationId = principal.organisation.id;
   const denied = (area: string) => json({ error: `This person's role (${principal.role}) cannot access ${area}.` });
   const canRoster = can(principal.role, "roster", "read");
@@ -202,6 +203,28 @@ export function buildAssistantTools(repository: Repository, principal: Principal
       },
     }),
     betaZodTool({
+      name: "get_policies",
+      eager_input_streaming: true,
+      description: "The business's policies and procedures (document control). For people who look after compliance: every document with its reference, kind, NDIS Practice Standards area, owner, status, version in use, next review date and review state (overdue, due_soon, ok), and how many people have acknowledged the version they must read (and how many are overdue), plus who is overdue on one document when documentId is given. For everyone else: the policy library and which documents they still have to read. Use for questions about policy reviews, who has read a policy, or audit readiness.",
+      inputSchema: z.object({ documentId: z.string().uuid().optional().describe("One document's id, from an earlier get_policies call, to list who has and has not read it.") }),
+      run: async ({ documentId }) => {
+        if (!extra.documents || !(await extra.documents.ready())) return json({ error: "Policies and procedures are not set up in this workspace yet." });
+        if (!can(principal.role, "compliance", "read")) {
+          const mine = await extra.documents.mine(organisationId, principal.id);
+          return json({ today: mine.today, documents: mine.items.map((item) => ({ reference: item.reference, title: item.title, kind: item.kind, area: item.area, mustRead: item.mine, state: item.state, dueAt: item.dueAt ?? null, acknowledgedAt: item.acknowledgedAt ?? null })) });
+        }
+        if (documentId) {
+          const document = await extra.documents.get(organisationId, documentId);
+          if (!document) return json({ error: "No document with that id." });
+          return json({ reference: document.reference, title: document.title, status: document.status, versionInUse: document.current?.versionNo ?? null, nextReviewOn: document.nextReviewOn ?? null, reviewState: document.reviewState, readers: document.readers,
+            people: document.people.map((person) => ({ name: person.name, role: person.role, state: person.state, openedAt: person.openedAt ?? null, acknowledgedAt: person.acknowledgedAt ?? null, dueAt: person.dueAt ?? null })).slice(0, 200) });
+        }
+        const register = await extra.documents.list(organisationId);
+        return json({ today: register.today, count: register.items.length, documents: register.items.slice(0, 150).map((item) => ({ id: item.id, reference: item.reference, title: item.title, kind: item.kind, area: item.area, status: item.status, owner: item.ownerName ?? null,
+          versionInUse: item.current?.versionNo ?? null, draftWaiting: Boolean(item.draft), nextReviewOn: item.nextReviewOn ?? null, reviewState: item.reviewState, mustRead: item.readers.required, acknowledged: item.readers.acknowledged, overdue: item.readers.overdue, percent: item.readers.percent })) });
+      },
+    }),
+    betaZodTool({
       name: "get_finance_summary",
       eager_input_streaming: true,
       description: "Invoices (participant, payer, service period, amount in AUD, status) and the current pay period's payroll lines (worker, hours, gross, net, status). Use for questions about unpaid claims, draft invoices or payroll awaiting review.",
@@ -311,7 +334,7 @@ export type AssistantEvent =
   | { type: "restart" }
   | { type: "proposal"; proposal: AssistantProposal };
 
-export interface AssistantRunOptions { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore; client?: Anthropic; onEvent?: (event: AssistantEvent) => void; signal?: AbortSignal; /** Matching rules (availability, leave, continuity), when there is a database. */ roster?: RosterStore }
+export interface AssistantRunOptions { dashboard?: DashboardStore; screening?: ScreeningStore; budgets?: BudgetStore; documents?: DocumentStore; client?: Anthropic; onEvent?: (event: AssistantEvent) => void; signal?: AbortSignal; /** Matching rules (availability, leave, continuity), when there is a database. */ roster?: RosterStore }
 
 let sharedClient: Anthropic | undefined;
 
@@ -344,7 +367,7 @@ export async function runAssistant(repository: Repository, principal: Principal,
     ...(model.startsWith("claude-haiku") ? {} : { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }),
     cache_control: { type: "ephemeral" },
     system: SYSTEM,
-    tools: buildAssistantTools(repository, principal, proposals, options.roster, { dashboard: options.dashboard, screening: options.screening, budgets: options.budgets }),
+    tools: buildAssistantTools(repository, principal, proposals, options.roster, { dashboard: options.dashboard, screening: options.screening, budgets: options.budgets, documents: options.documents }),
     messages,
   }, { signal: options.signal });
 

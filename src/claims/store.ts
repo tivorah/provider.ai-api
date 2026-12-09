@@ -144,12 +144,12 @@ export function createClaimStore(databaseUrl: string) {
 
   /** The shift with who is on it, for checking who may claim against it. */
   const shiftFor = async (organisationId: string, shiftId: string) => {
-    const [row] = await sql`select s.id, s.status, s.employee_id, s.participant_id, lower(e.email) as employee_email, (s.starts_at at time zone o.timezone)::date as local_date
+    const [row] = await sql`select s.id, s.status, s.employee_id, s.participant_id, employee_sign_in_email(e.user_id, e.email) as employee_email, (s.starts_at at time zone o.timezone)::date as local_date
       from shifts s join organisations o on o.id = s.organisation_id left join employees e on e.id = s.employee_id where s.organisation_id = ${organisationId} and s.id = ${shiftId}`;
     return row ? { id: row.id as string, status: row.status as string, employeeId: (row.employee_id as string) ?? undefined, employeeEmail: (row.employee_email as string) ?? undefined, date: day(row.local_date) } : undefined;
   };
   const claimFor = async (organisationId: string, claimId: string) => {
-    const [row] = await sql`select c.id, c.shift_id, c.status, c.kind, c.invoice_id, c.pay_period_id, lower(e.email) as employee_email from shift_claims c left join employees e on e.id = c.employee_id where c.organisation_id = ${organisationId} and c.id = ${claimId}`;
+    const [row] = await sql`select c.id, c.shift_id, c.status, c.kind, c.invoice_id, c.pay_period_id, employee_sign_in_email(e.user_id, e.email) as employee_email from shift_claims c left join employees e on e.id = c.employee_id where c.organisation_id = ${organisationId} and c.id = ${claimId}`;
     return row ? { id: row.id as string, shiftId: row.shift_id as string, status: row.status as ClaimStatus, kind: row.kind as ClaimKind, locked: Boolean(row.invoice_id || row.pay_period_id), employeeEmail: (row.employee_email as string) ?? undefined } : undefined;
   };
 
@@ -185,9 +185,9 @@ export function createClaimStore(databaseUrl: string) {
     },
     shiftFor,
     claimFor,
-    /** The signed-in person's worker record in this business, matched by email the way their shifts are. */
+    /** The signed-in person's worker record in this business, matched the way their shifts are (tied sign-in, else email). */
     async workerFor(organisationId: string, email: string) {
-      const [row] = await sql`select id from employees where organisation_id = ${organisationId} and lower(email) = lower(${email}) limit 1`;
+      const [row] = await sql`select id from employees where organisation_id = ${organisationId} and employee_sign_in_email(user_id, email) = lower(${email}) order by user_id is null limit 1`;
       return (row?.id as string) ?? undefined;
     },
     async list(organisationId: string, filter: Parameters<typeof selectClaims>[2]) { await need(); return selectClaims(sql, organisationId, filter); },

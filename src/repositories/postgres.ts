@@ -38,6 +38,12 @@ const mapDocument = (row: Row<typeof documentColumns>, uploadedByName?: string):
 
 const missingRelation = (error: unknown): boolean => { const seen = error as { code?: string; cause?: unknown } | undefined; return Boolean(seen) && (seen!.code === "42P01" || (seen!.cause !== undefined && missingRelation(seen!.cause))); };
 
+
+/**
+ * Whether the employee row is the signed-in worker with this email: the record tied to their sign-in, or a record not
+ * tied to any sign-in yet that carries the email (0044).
+ */
+const isWorker = (email: string) => sql`employee_sign_in_email(${employees.userId}, ${employees.email}) = ${email.toLowerCase()}`;
 export class PostgresRepository implements Repository {
   private readonly client;
   private readonly db;
@@ -442,7 +448,7 @@ export class PostgresRepository implements Repository {
     const workerEmail = query?.workerEmail;
     const conditions = [eq(shifts.organisationId, organisationId), gte(shifts.startsAt, from), lte(shifts.startsAt, to)];
     if (query?.participantId) conditions.push(eq(shifts.participantId, query.participantId));
-    if (workerEmail) { conditions.push(eq(employees.email, workerEmail.toLowerCase())); conditions.push(ne(shifts.status, "draft")); conditions.push(ne(shifts.status, "cancelled")); }
+    if (workerEmail) { conditions.push(isWorker(workerEmail)); conditions.push(ne(shifts.status, "draft")); conditions.push(ne(shifts.status, "cancelled")); }
     const rows = await this.db.select({ shift: shifts, participant: participants, employee: employees })
       .from(shifts).innerJoin(participants, and(eq(shifts.participantId, participants.id), eq(participants.organisationId, organisationId)))
       .leftJoin(employees, and(eq(shifts.employeeId, employees.id), eq(employees.organisationId, organisationId)))
@@ -453,7 +459,7 @@ export class PostgresRepository implements Repository {
     const [result] = await this.db.select({ shift: shifts, participant: participants, employee: employees }).from(shifts)
       .innerJoin(participants, and(eq(shifts.participantId, participants.id), eq(participants.organisationId, organisationId)))
       .innerJoin(employees, and(eq(shifts.employeeId, employees.id), eq(employees.organisationId, organisationId)))
-      .where(and(eq(shifts.id, shiftId), eq(shifts.organisationId, organisationId), eq(employees.email, workerEmail.toLowerCase()))).limit(1);
+      .where(and(eq(shifts.id, shiftId), eq(shifts.organisationId, organisationId), isWorker(workerEmail))).limit(1);
     return result ? this.mapShift(result.shift, result.participant, result.employee) : undefined;
   }
   async createShift(organisationId: string, actorUserId: string, input: CreateShiftInput): Promise<Shift | undefined> {
@@ -525,7 +531,7 @@ export class PostgresRepository implements Repository {
   async listShiftOffers(organisationId: string, filter: { shiftId?: string; workerEmail?: string; status?: ShiftOfferStatus }) {
     const rows = await this.db.execute(sql`${this.offerSelect} where o.organisation_id = ${organisationId}
       ${filter.shiftId ? sql`and o.shift_id = ${filter.shiftId}` : sql``}
-      ${filter.workerEmail ? sql`and lower(e.email) = ${filter.workerEmail.toLowerCase()}` : sql``}
+      ${filter.workerEmail ? sql`and employee_sign_in_email(e.user_id, e.email) = ${filter.workerEmail.toLowerCase()}` : sql``}
       order by o.created_at desc limit 200`) as unknown as Record<string, unknown>[];
     const offers = rows.map((row) => this.mapOffer(row));
     return filter.status ? offers.filter((offer) => offer.status === filter.status) : offers;
@@ -535,7 +541,7 @@ export class PostgresRepository implements Repository {
       // Lock the offer and its shift, so two workers accepting at the same moment cannot both win.
       const locked = await tx.execute(sql`select o.id, o.status, o.expires_at, o.shift_id, o.employee_id, s.employee_id as assigned, s.status as shift_status, s.ends_at
         from shift_offers o join shifts s on s.id = o.shift_id join employees e on e.id = o.employee_id
-        where o.organisation_id = ${organisationId} and o.id = ${offerId} and lower(e.email) = ${workerEmail.toLowerCase()} for update of o, s`) as unknown as Array<{ status: string; expires_at: Date; shift_id: string; employee_id: string; assigned: string | null; shift_status: string; ends_at: Date }>;
+        where o.organisation_id = ${organisationId} and o.id = ${offerId} and employee_sign_in_email(e.user_id, e.email) = ${workerEmail.toLowerCase()} for update of o, s`) as unknown as Array<{ status: string; expires_at: Date; shift_id: string; employee_id: string; assigned: string | null; shift_status: string; ends_at: Date }>;
       const offer = locked[0];
       if (!offer) return { ok: false, reason: "not_found" } as const;
       if (offer.status !== "pending") return { ok: false, reason: "not_pending" } as const;
@@ -561,7 +567,7 @@ export class PostgresRepository implements Repository {
     return rows.length > 0;
   }
   async transitionShift(organisationId: string, shiftId: string, action: "clock-in" | "clock-out", workerEmail: string, completionNote?: string, noteSource?: "manual" | "ai_assisted"): Promise<Shift | undefined> {
-    const [employee] = await this.db.select().from(employees).where(and(eq(employees.organisationId, organisationId), eq(employees.email, workerEmail.toLowerCase()))).limit(1);
+    const [employee] = await this.db.select().from(employees).where(and(eq(employees.organisationId, organisationId), isWorker(workerEmail))).orderBy(sql`${employees.userId} is null`).limit(1);
     if (!employee) return undefined;
     const expected = action === "clock-in" ? "published" : "in_progress";
     const [row] = await this.db.update(shifts).set(action === "clock-in"

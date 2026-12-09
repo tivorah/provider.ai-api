@@ -34,7 +34,7 @@ export const peopleRemovalRoutes: FastifyPluginAsync = async (app) => {
     app.repository.appendAudit({ organisationId: request.principal!.organisation.id, actorUserId: request.principal!.id, action, entityType, entityId, requestId: request.id, ipAddress: request.ip, metadata });
 
   /**
-   * The sign-in that belongs to a worker (matched on email), and whether it may be switched off from here.
+   * The sign-in that belongs to a worker (pass their sign-in email: the tied sign-in's, else the record's), and whether it may be switched off from here.
    * Owners, administrators and the person doing this are left to Team & access, which has its own safeguards.
    */
   const signInFor = async (organisationId: string, email: string, actorId: string) => {
@@ -53,14 +53,14 @@ export const peopleRemovalRoutes: FastifyPluginAsync = async (app) => {
 
   // ── Team members ─────────────────────────────────────────────────────────
   const workerFacts = async (organisationId: string, employeeId: string) => {
-    const [row] = await sql!`select e.id, e.first_name, e.last_name, e.email, e.status,
+    const [row] = await sql!`select e.id, e.first_name, e.last_name, e.email, e.status, employee_sign_in_email(e.user_id, e.email) as sign_in_email,
         (select count(*) from shifts s where s.employee_id = e.id) as shifts,
         (select count(*) from payroll_lines l where l.employee_id = e.id) as pay_lines,
         (select count(*) from shifts s where s.employee_id = e.id and s.starts_at > now() and s.status in ('draft', 'published')) as upcoming,
         (select count(*) from shifts s where s.employee_id = e.id and s.status = 'in_progress') as underway,
         (select count(*) from shift_offers o where o.employee_id = e.id and o.status = 'pending') as offers
       from employees e where e.organisation_id = ${organisationId} and e.id = ${employeeId}`;
-    return row ? { id: row.id as string, name: `${row.first_name} ${row.last_name}`, email: row.email as string, status: row.status as string, shifts: n(row.shifts), payLines: n(row.pay_lines), upcoming: n(row.upcoming), underway: n(row.underway), offers: n(row.offers) } : undefined;
+    return row ? { id: row.id as string, name: `${row.first_name} ${row.last_name}`, email: row.email as string, signInEmail: row.sign_in_email as string, status: row.status as string, shifts: n(row.shifts), payLines: n(row.pay_lines), upcoming: n(row.upcoming), underway: n(row.underway), offers: n(row.offers) } : undefined;
   };
 
   app.get("/employees/:id/removal", async (request, reply) => {
@@ -69,7 +69,7 @@ export const peopleRemovalRoutes: FastifyPluginAsync = async (app) => {
     const params = id.safeParse(request.params);
     const facts = params.success ? await workerFacts(request.principal!.organisation.id, params.data.id) : undefined;
     if (!facts) return notFound(reply, "Team member");
-    return { data: { ...facts, canDelete: facts.shifts === 0 && facts.payLines === 0, signIn: await signInFor(request.principal!.organisation.id, facts.email, request.principal!.id) } };
+    return { data: { ...facts, canDelete: facts.shifts === 0 && facts.payLines === 0, signIn: await signInFor(request.principal!.organisation.id, facts.signInEmail, request.principal!.id) } };
   });
 
   // Mark as left: off every shift still to come (they become open shifts), offers withdrawn, and their sign-in stopped if asked.
@@ -81,15 +81,15 @@ export const peopleRemovalRoutes: FastifyPluginAsync = async (app) => {
     const body = z.object({ stopSignIn: z.boolean().default(true) }).strict().safeParse(request.body ?? {});
     if (!params.success || !body.success) return reply.code(400).send({ error: { code: "VALIDATION_FAILED", message: "Check the request" } });
     const result = await sql.begin(async (tx) => {
-      const [person] = await tx`select id, email, status from employees where organisation_id = ${principal.organisation.id} and id = ${params.data.id} for update`;
+      const [person] = await tx`select id, employee_sign_in_email(user_id, email) as sign_in_email, status from employees where organisation_id = ${principal.organisation.id} and id = ${params.data.id} for update`;
       if (!person) return undefined;
       const freed = await tx`update shifts set employee_id = null, updated_at = now() where organisation_id = ${principal.organisation.id} and employee_id = ${person.id} and starts_at > now() and status in ('draft', 'published') returning id`;
       const withdrawn = await tx`update shift_offers set status = 'withdrawn', responded_at = now() where organisation_id = ${principal.organisation.id} and employee_id = ${person.id} and status = 'pending' returning id`;
       await tx`update employees set status = 'terminated', updated_at = now() where id = ${person.id}`;
-      return { email: person.email as string, freed: freed.length, withdrawn: withdrawn.length };
+      return { signInEmail: person.sign_in_email as string, freed: freed.length, withdrawn: withdrawn.length };
     });
     if (!result) return notFound(reply, "Team member");
-    const signInStopped = body.data.stopSignIn ? await stopSignIn(request, result.email) : false;
+    const signInStopped = body.data.stopSignIn ? await stopSignIn(request, result.signInEmail) : false;
     await refreshCache(app, principal.organisation.id);
     await audit(request, "employee.left", "employee", params.data.id, { shiftsFreed: result.freed, offersWithdrawn: result.withdrawn, signInStopped });
     // The shifts they leave behind need a worker: any bot that fills open shifts hears about it.
@@ -125,7 +125,7 @@ export const peopleRemovalRoutes: FastifyPluginAsync = async (app) => {
     if (!trash || !(await trashReady(trash, reply))) return trash ? reply : unavailable(reply);
     try { await trash.moveToTrash(principal.organisation.id, "employee", facts.id, principal.id); }
     catch (error) { if (referenced(error)) return reply.code(409).send({ error: { code: "HAS_HISTORY", message: `${facts.name} was just given a shift, so they can no longer be deleted. Mark them as left instead.` } }); throw error; }
-    const signInStopped = body.data.stopSignIn ? await stopSignIn(request, facts.email) : false;
+    const signInStopped = body.data.stopSignIn ? await stopSignIn(request, facts.signInEmail) : false;
     await refreshCache(app, principal.organisation.id);
     await audit(request, "employee.deleted", "employee", facts.id, { signInStopped });
     return { data: { signInStopped } };

@@ -16,6 +16,8 @@
 import { createHmac, randomInt } from "node:crypto";
 import type postgres from "postgres";
 import { createDatabaseClient } from "../db/connection.js";
+import { workerLinkMethods } from "./worker-links.js";
+import { signInMergeMethods } from "./sign-in-merge.js";
 
 export const ACCESS_CODE_DAYS = 7;
 /** How long a link code can last, in days. Null: until it is used or cancelled. */
@@ -30,8 +32,10 @@ const LENGTH = 10;
 export const normaliseCode = (value: string) => value.toUpperCase().replace(/[^A-Z0-9]/g, "");
 export const formatCode = (value: string) => { const code = normaliseCode(value); return `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`; };
 export const looksLikeCode = (value: string) => new RegExp(`^[${ALPHABET}]{${LENGTH}}$`).test(normaliseCode(value));
-const hashCode = (code: string) => createHmac("sha256", process.env.AUTH_SECRET || "provider-ai-access-codes").update(`access-code:${normaliseCode(code)}`).digest("hex");
-const newCode = () => Array.from({ length: LENGTH }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
+/** HMAC of a code within a namespace, so a code of one kind never matches another kind. */
+export const hashWith = (namespace: string, code: string) => createHmac("sha256", process.env.AUTH_SECRET || "provider-ai-access-codes").update(`${namespace}:${normaliseCode(code)}`).digest("hex");
+const hashCode = (code: string) => hashWith("access-code", code);
+export const newCode = () => Array.from({ length: LENGTH }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
 /** "ava.williams@gmail.com" → "a•••s@gmail.com": enough to recognise, not enough to harvest. */
 export const maskEmail = (email: string) => { const [name = "", domain = ""] = email.split("@"); return `${name.slice(0, 1)}${"•".repeat(Math.min(5, Math.max(1, name.length - 2)))}${name.length > 1 ? name.slice(-1) : ""}@${domain}`; };
 
@@ -58,7 +62,7 @@ export function createAppAccessStore(databaseUrl: string) {
   const iso = (value: unknown) => (value ? new Date(value as string | Date).toISOString() : undefined);
   const usableCode = (db: typeof sql | postgres.TransactionSql<Record<string, never>>) => db`c.used_at is null and c.revoked_at is null and (c.expires_at is null or c.expires_at > now())`;
 
-  /** The member (if any) whose sign-in is this employee's email, in the same business. */
+  /** The member (if any) with this sign-in email in the business: pass the employee's sign-in email (tied sign-in, else record email). */
   const accountFor = async (organisationId: string, email: string) => {
     const [row] = await sql`select u.id, u.email, u.last_login_at, m.status, m.role, m.custom_role_id from memberships m join users u on u.id = m.user_id
       where m.organisation_id = ${organisationId} and lower(u.email) = lower(${email}) and u.is_active`;
@@ -66,14 +70,16 @@ export function createAppAccessStore(databaseUrl: string) {
   };
 
   return {
+    ...workerLinkMethods(sql),
+    ...signInMergeMethods(sql),
     close: () => sql.end({ timeout: 2 }),
     async ready() { try { await sql`select 1 from worker_access_codes limit 1`; return true; } catch (error) { if (missing(error)) return false; throw error; } },
 
     /** Where one team member stands: signed in and active, invited with a code, switched off, or nothing yet. */
     async status(organisationId: string, employeeId: string, actorId?: string): Promise<AppAccess | undefined> {
-      const [employee] = await sql`select id, first_name, last_name, email, status from employees where organisation_id = ${organisationId} and id = ${employeeId}`;
+      const [employee] = await sql`select id, first_name, last_name, email, status, employee_sign_in_email(user_id, email) as sign_in_email from employees where organisation_id = ${organisationId} and id = ${employeeId}`;
       if (!employee) return undefined;
-      const account = await accountFor(organisationId, employee.email as string);
+      const account = await accountFor(organisationId, employee.sign_in_email as string);
       const [code] = await sql`select c.created_at, c.expires_at from worker_access_codes c where c.organisation_id = ${organisationId} and c.employee_id = ${employeeId} and ${usableCode(sql)} order by c.created_at desc limit 1`;
       const protectedReason = account ? (account.id === actorId ? "This is your own sign-in." : ["owner", "administrator"].includes(account.role as string) && !account.custom_role_id ? "They are an owner or administrator; change their access in Team & access." : undefined) : undefined;
       return {
@@ -87,7 +93,7 @@ export function createAppAccessStore(databaseUrl: string) {
     /** The state of everyone on the Workforce list, for the badges there. */
     async states(organisationId: string): Promise<Record<string, AppAccessState>> {
       const rows = await sql`select e.id,
-          (select m.status from memberships m join users u on u.id = m.user_id where m.organisation_id = e.organisation_id and lower(u.email) = lower(e.email) and u.is_active limit 1) as member_status,
+          (select m.status from memberships m join users u on u.id = m.user_id where m.organisation_id = e.organisation_id and lower(u.email) = employee_sign_in_email(e.user_id, e.email) and u.is_active limit 1) as member_status,
           exists (select 1 from worker_access_codes c where c.employee_id = e.id and ${usableCode(sql)}) as invited
         from employees e where e.organisation_id = ${organisationId}`;
       return Object.fromEntries(rows.map((row) => [row.id as string, row.member_status ? (row.member_status === "active" ? "active" : "off") : row.invited ? "invited" : "none"]));
@@ -116,7 +122,7 @@ export function createAppAccessStore(databaseUrl: string) {
     async lookup(code: string): Promise<CodeLookup | undefined> {
       if (!looksLikeCode(code)) return undefined;
       const [row] = await sql`select c.id, c.kind, c.organisation_id, c.employee_id, c.expires_at, c.email as code_email, c.role, o.name as organisation_name,
-          e.first_name, e.last_name, e.email, e.status as employee_status, r.name as custom_role_name
+          e.first_name, e.last_name, employee_sign_in_email(e.user_id, e.email) as email, e.status as employee_status, r.name as custom_role_name
         from worker_access_codes c join organisations o on o.id = c.organisation_id left join employees e on e.id = c.employee_id left join organisation_roles r on r.id = c.custom_role_id
         where c.code_hash = ${hashCode(code)} and ${usableCode(sql)}`;
       if (!row) return undefined;
@@ -136,9 +142,9 @@ export function createAppAccessStore(databaseUrl: string) {
 
     /**
      * Use a code. A worker code adds the business as a support worker; a member code adds it with the role on the code,
-     * and only for the sign-in with the email the code was made for. Everything happens together or not at all. If the
-     * business had a worker's email differently, its record is updated to the sign-in's email (that is how their shifts
-     * find them), unless someone else in the business already has that email.
+     * and only for the sign-in with the email the code was made for. Everything happens together or not at all. A worker
+     * code ties the Workforce record to the sign-in that used it (that is how their shifts find them), so the business may
+     * keep a different email for them; it is refused if another record in the business already belongs to that sign-in.
      */
     async redeem(code: string, user: { id: string; email: string }): Promise<Redeemed> {
       return sql.begin(async (tx) => {
@@ -159,6 +165,12 @@ export function createAppAccessStore(databaseUrl: string) {
 
         const [employee] = await tx`select id, email, status from employees where id = ${found.employee_id} for update`;
         if (!employee || employee.status === "terminated") throw new AccessRefusal("CODE_UNAVAILABLE", "That code is no longer valid. Ask the business for a new one.", 404);
+        // Another record here already belongs to this sign-in (tied to it, or not tied yet and carrying its email).
+        const [clash] = await tx`select id, user_id from employees where organisation_id = ${organisationId} and id <> ${employee.id}
+          and (user_id = ${user.id} or (user_id is null and lower(email) = lower(${user.email})))`;
+        if (clash) throw new AccessRefusal(clash.user_id ? "SIGN_IN_IN_USE" : "EMAIL_IN_USE", clash.user_id
+          ? "Your sign-in is already linked to another worker record at that business. Ask them to check your details."
+          : "Someone else in that business already uses this email. Ask the business to check your details, or sign in with the email they have for you.");
         if (!existing) {
           const [{ count }] = await tx`select count(*)::int as count from memberships m left join organisation_roles r on r.id = m.custom_role_id
             where m.user_id = ${user.id} and m.status = 'active' and (m.role = 'support_worker' or r.base_role = 'support_worker')` as unknown as [{ count: number }];
@@ -168,13 +180,8 @@ export function createAppAccessStore(databaseUrl: string) {
           // The business sent a new code, so it wants this person back in.
           await tx`update memberships set status = 'active', updated_at = now() where id = ${existing.id}`;
         }
-        let relinked = false;
-        if ((employee.email as string).toLowerCase() !== user.email.toLowerCase()) {
-          const [clash] = await tx`select id from employees where organisation_id = ${organisationId} and lower(email) = lower(${user.email}) and id <> ${employee.id}`;
-          if (clash) throw new AccessRefusal("EMAIL_IN_USE", "Someone else in that business already uses this email. Ask the business to check your details, or sign in with the email they have for you.");
-          await tx`update employees set email = ${user.email.toLowerCase()}, updated_at = now() where id = ${employee.id}`;
-          relinked = true;
-        }
+        await tx`update employees set user_id = ${user.id}, updated_at = now() where id = ${employee.id}`;
+        const relinked = (employee.email as string).toLowerCase() !== user.email.toLowerCase();
         await tx`update worker_access_codes set used_at = now(), used_by = ${user.id} where id = ${found.id}`;
         return { kind: "worker", organisationId, codeId: found.id as string, employeeId: employee.id as string, joined: !existing, reactivated: Boolean(existing && existing.status !== "active"), relinked, roleChanged: false };
       });
@@ -231,9 +238,9 @@ export function createAppAccessStore(databaseUrl: string) {
       return { timeZone: (row?.timezone as string) || "Australia/Sydney", contactEmail: contact };
     },
 
-    /** The employee record behind a signed-in person in one business (matched on email, as shifts are). */
+    /** The employee record behind a signed-in person in one business (matched as shifts are: the tied sign-in, else email). */
     async employeeFor(organisationId: string, email: string) {
-      const [row] = await sql`select e.id, e.first_name, e.last_name, e.job_title, e.status from employees e where e.organisation_id = ${organisationId} and lower(e.email) = lower(${email}) limit 1`;
+      const [row] = await sql`select e.id, e.first_name, e.last_name, e.job_title, e.status from employees e where e.organisation_id = ${organisationId} and employee_sign_in_email(e.user_id, e.email) = lower(${email}) order by e.user_id is null limit 1`;
       return row ? { id: row.id as string, name: `${row.first_name} ${row.last_name}`, jobTitle: row.job_title as string, status: row.status as string } : undefined;
     },
   };

@@ -311,7 +311,7 @@ export function createRosterStore(databaseUrl: string) {
 
     // ── Availability ───────────────────────────────────────────────────────
     employeeByEmail: (organisationId: string, email: string) => guard(async () => {
-      const [row] = await sql`select id, first_name, last_name, status::text as status from employees where organisation_id = ${organisationId} and lower(email) = lower(${email}) order by (status = 'active') desc limit 1`;
+      const [row] = await sql`select id, first_name, last_name, status::text as status from employees where organisation_id = ${organisationId} and employee_sign_in_email(user_id, email) = lower(${email}) order by (status = 'active') desc, user_id is null limit 1`;
       return row ? { id: row.id as string, firstName: row.first_name as string, lastName: row.last_name as string, status: row.status as string } : undefined;
     }),
     employee: (organisationId: string, employeeId: string) => guard(async () => {

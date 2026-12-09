@@ -183,3 +183,85 @@ export function leadAlertEmail(input: { to: string[]; organisation: string; kind
     footnote: `You get these because you look after leads at ${input.organisation}.`,
   };
 }
+
+/**
+ * Policies and procedures someone must read and acknowledge: sent when a document is published (`kind: "new"`) and by
+ * Dot as a reminder. Document titles are the business's own policy names, never about a participant.
+ */
+export function documentsToReadEmail(input: { to: string; firstName: string; organisation: string; kind: "new" | "reminder"; documents: Array<{ reference: string; title: string; due: string; overdue?: boolean }>; botName?: string; reminder?: number; replyTo?: string }): EmailMessage {
+  const one = input.documents.length === 1;
+  const first = input.documents[0]!;
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: input.kind === "new" ? `Please read: ${first.title} · ${input.organisation}` : `${one ? "A policy is" : `${input.documents.length} policies are`} waiting for you to read · ${input.organisation}`,
+    eyebrow: input.kind === "new" ? "Policies and procedures" : `${input.botName ?? "Reminder"} · policies to read`,
+    heading: input.kind === "new" ? `${input.firstName}, there is ${first.reference.startsWith("PRO") ? "a procedure" : "a policy"} to read` : `${input.firstName}, ${one ? "a policy is" : "some policies are"} still to read`,
+    paragraphs: [
+      input.kind === "new" ? `${input.organisation} has published ${one ? "a document" : "documents"} you need to read and acknowledge.` : `${one ? "This document is" : "These documents are"} still waiting for you to read and acknowledge${input.reminder && input.reminder > 1 ? ` (reminder ${input.reminder})` : ""}.`,
+      "Open each one, read it, then press \"I have read and understood this\". It takes a few minutes and is part of how the business shows it meets the NDIS Practice Standards.",
+    ],
+    points: input.documents.slice(0, 10).map((document) => ({ text: `${document.reference} ${document.title}: ${document.overdue ? "overdue since" : "by"} ${document.due}`, tone: document.overdue ? "warning" as const : "info" as const })),
+    button: { label: one ? "Read it now" : "Read them now", url: webUrl("/#/documents") },
+    footnote: "Questions about a policy? Ask your manager or the person who owns it.",
+  };
+}
+
+/** A business added a worker with the link code they gave it (Workforce → Add a worker by code). */
+export function workerAddedEmail(input: { to: string; firstName: string; organisation: string; by: string; replyTo?: string }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation, replyTo: input.replyTo,
+    subject: `${input.organisation} is now linked to your VivaWorkbench sign-in`,
+    eyebrow: "Linked business", heading: `${input.firstName}, you can now open ${input.organisation}`,
+    paragraphs: [
+      `${input.by} at ${input.organisation} used your link code and added you as a support worker. Your shifts, notes and pay for ${input.organisation} now open with the sign-in you already have.`,
+      "Switch between your businesses from the menu at the top of the sidebar, or in the shift app. Each business only sees its own records.",
+    ],
+    button: { label: "Open VivaWorkbench", url: webUrl("/#/dashboard") },
+    footnote: `Didn't give ${input.organisation} your code? Leave it from Settings → Linked businesses and let us know.`,
+  };
+}
+
+/** A worker left the business from their own sign-in. To the owners, so the roster is not left with gaps. */
+export function workerLeftEmail(input: { to: string[]; organisation: string; name: string; upcoming: number; withdrawn: number }): EmailMessage {
+  const shifts = input.upcoming === 1 ? "1 upcoming shift" : `${input.upcoming} upcoming shifts`;
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `${input.name} left ${input.organisation} on VivaWorkbench`,
+    eyebrow: "Workforce", heading: `${input.name} has left your business`,
+    paragraphs: [
+      `${input.name} removed ${input.organisation} from their sign-in, so they can no longer see its shifts. Their Workforce record, past shifts, notes and pay are kept.`,
+      input.upcoming ? `They still have ${shifts} on the roster. Give ${input.upcoming === 1 ? "it" : "them"} to someone else.` : "They had no upcoming shifts.",
+      ...(input.withdrawn ? [`${input.withdrawn === 1 ? "A shift offer" : `${input.withdrawn} shift offers`} waiting on them ${input.withdrawn === 1 ? "was" : "were"} withdrawn.`] : []),
+    ],
+    button: { label: input.upcoming ? "Open the roster" : "Open Workforce", url: webUrl(input.upcoming ? "/#/roster" : "/#/people") },
+  };
+}
+
+/** Sent to the sign-in being folded into another: the code that proves it is theirs. */
+export function mergeCodeEmail(input: { to: string; firstName: string; code: string; keepEmail: string; minutes: number }): EmailMessage {
+  return {
+    to: [input.to],
+    subject: `${input.code} is your code to combine VivaWorkbench sign-ins`,
+    eyebrow: "Combine sign-ins", heading: `${input.code.slice(0, 3)} ${input.code.slice(3)}`,
+    paragraphs: [
+      `${input.firstName}, someone signed in as ${input.keepEmail} asked to combine this sign-in (${input.to}) into theirs. If that is you, enter this code to see what will move.`,
+      `It works once, for ${input.minutes} minutes. Once combined, you sign in with ${input.keepEmail} only, and this email stops working for VivaWorkbench.`,
+    ],
+    footnote: "If you did not ask for this, someone knows this sign-in's password. Do not share the code. Sign in and change your password.",
+  };
+}
+
+/** Sent to both addresses once two sign-ins are combined. */
+export function mergeDoneEmail(input: { to: string[]; keepEmail: string; otherEmail: string; businesses: string[] }): EmailMessage {
+  return {
+    to: input.to,
+    subject: "Your VivaWorkbench sign-ins were combined",
+    eyebrow: "Combine sign-ins", heading: "Two sign-ins are now one",
+    paragraphs: [
+      `${input.otherEmail} was combined into ${input.keepEmail}. From now on, sign in with ${input.keepEmail}. The password for ${input.otherEmail} no longer works.`,
+      input.businesses.length ? `These businesses moved across: ${input.businesses.join(", ")}. Your shifts, records and pay there are unchanged.` : "Your shifts, records and pay are unchanged.",
+    ],
+    button: { label: "Sign in", url: webUrl("/") },
+    footnote: "If you did not do this, contact the businesses you work for straight away.",
+  };
+}

@@ -13,7 +13,7 @@
 import { assistantConfigured, runAssistant } from "../ai/assistant.js";
 import { findSectorNews, NEWS_UNAVAILABLE_ON_BEDROCK } from "../ai/news.js";
 import { buildPrincipal } from "../auth/principal.js";
-import { incidentNotReportedEmail, invoiceReminderEmail, noteMissingEmail, noteSentBackEmail, shiftOfferEmail, when } from "../email/messages.js";
+import { documentsToReadEmail, incidentNotReportedEmail, invoiceReminderEmail, noteMissingEmail, noteSentBackEmail, shiftOfferEmail, when } from "../email/messages.js";
 import type { EmailMessage, EmailOutcome } from "../email/send.js";
 import type { FinanceStore } from "../finance/store.js";
 import type { Repository } from "../repositories/index.js";
@@ -23,6 +23,7 @@ import type { RosterStore } from "../roster/store.js";
 import type { LeadEngine } from "../leads/engine.js";
 import type { BudgetStore } from "../budgets/store.js";
 import { attentionOf, reviewTitle } from "../budgets/store.js";
+import { reviewTaskTitle, type DocumentStore } from "../documents/store.js";
 import { randomUUID } from "node:crypto";
 import type { AiFeature } from "../ai-usage/config.js";
 import { isCreditsRefusal, onBedrock, refusalMessage, type AiScope } from "../ai-usage/meter.js";
@@ -31,7 +32,7 @@ import type { GateResult } from "../ai-usage/logic.js";
 export interface BotUsage { check(scope: AiScope): Promise<GateResult>; run<T>(scope: AiScope, work: () => Promise<T>): Promise<T> }
 
 export interface BotResult { status: "ok" | "failed"; summary: string; findings: Finding[]; /** Shifts this run left without a worker, for the open-shift bot. */ opened?: number }
-export interface Dependencies { /** AI credits: each run's AI calls are checked and counted against the business. */ usage?: BotUsage; repository: Repository; finance?: FinanceStore; bots: BotStore; roster?: RosterStore; leads?: LeadEngine; budgets?: BudgetStore; send: (message: EmailMessage) => Promise<EmailOutcome>; emailReady: boolean; log?: { info(details: object, text: string): void } }
+export interface Dependencies { /** AI credits: each run's AI calls are checked and counted against the business. */ usage?: BotUsage; repository: Repository; finance?: FinanceStore; bots: BotStore; roster?: RosterStore; leads?: LeadEngine; budgets?: BudgetStore; documents?: DocumentStore; send: (message: EmailMessage) => Promise<EmailOutcome>; emailReady: boolean; log?: { info(details: object, text: string): void } }
 /** What narrowed this run: answers to offers, one submitted note, or the event that started it. */
 export interface RunOptions { answers?: OfferAnswer[]; noteId?: string; event?: string }
 
@@ -390,13 +391,13 @@ async function buildRoster({ roster, bots }: Dependencies, bot: Bot): Promise<Bo
 }
 
 /** A custom bot: its prompt goes to Sage, with the permissions of the person who made the bot. Sage can only suggest. */
-async function runPrompt({ repository, roster, budgets }: Dependencies, bot: Bot, options: RunOptions): Promise<BotResult> {
+async function runPrompt({ repository, roster, budgets, documents }: Dependencies, bot: Bot, options: RunOptions): Promise<BotResult> {
   if (!assistantConfigured()) return { status: "failed", summary: "Custom bots need Sage to be switched on for this workspace.", findings: [] };
   const owner = bot.createdBy ? await repository.getPrincipal(bot.createdBy, bot.organisationId) : undefined;
   if (!owner || owner.membership.status === "suspended") return { status: "failed", summary: "The person who created this bot no longer has access, so it cannot run. Create it again from your own account.", findings: [] };
   const principal = buildPrincipal(owner.user, owner.organisation, owner.membership);
   const why = options.event ? ` This run started because this just happened: ${options.event}.` : "";
-  const result = await runAssistant(repository, principal, [{ role: "user", content: `${bot.prompt}\n\nYou are running as a bot called ${bot.name}, with nobody watching live.${why} Look things up, then report in a few short sentences, most important first. If nothing needs attention, say so in one sentence.` }], { roster, budgets });
+  const result = await runAssistant(repository, principal, [{ role: "user", content: `${bot.prompt}\n\nYou are running as a bot called ${bot.name}, with nobody watching live.${why} Look things up, then report in a few short sentences, most important first. If nothing needs attention, say so in one sentence.` }], { roster, budgets, documents });
   return { status: "ok", summary: result.reply.slice(0, 1500), findings: result.proposals.map((proposal): Finding => ({ title: proposal.title, detail: `${proposal.detail}. ${proposal.reason} Open Sage to apply it.`, page: "roster", tone: "info" })) };
 }
 
@@ -457,8 +458,81 @@ async function watchBudgets({ budgets }: Dependencies, bot: Bot): Promise<BotRes
 }
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
+/** Dot chases a document only when it is overdue or due within this many days, so people are not nagged the day it is published. */
+const READ_CHASE_DAYS = 3;
+/**
+ * Dot. Policies and procedures: reviews coming up or overdue, and people who have not read what they must.
+ * When set to act: a review task goes to each document's owner (or the person who switched Dot on), one per document
+ * while it is open; each person with something overdue or due soon gets one email a week listing it, three times at
+ * most per version. A review still open after two weeks, and anyone reminded three times, is handed to a person.
+ */
+async function keepPolicies({ documents, bots, send, emailReady }: Dependencies, bot: Bot): Promise<BotResult> {
+  if (!documents) return { status: "ok", summary: "Policies and procedures are not set up yet, so there was nothing to check.", findings: [] };
+  if (!(await documents.ready())) return { status: "failed", summary: "This bot needs the latest database update before it can run.", findings: [] };
+  const watch = await documents.watch(bot.organisationId);
+  const { reviews, readers } = watch;
+  if (!reviews.length && !readers.length) return { status: "ok", summary: "Every document in use is reviewed on time, and everyone has read what they need to.", findings: [] };
+  const organisation = await bots.organisation(bot.organisationId);
+  const day = new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short", timeZone: organisation.timeZone });
+  const calendar = (value: string) => shortDay.format(new Date(`${value}T00:00:00Z`));
+  const overdueReviews = reviews.filter((review) => review.state === "overdue");
+  const behind = readers.filter((reader) => reader.documents.some((document) => document.state === "overdue"));
+  const counts = sentences([
+    overdueReviews.length ? `${plural(overdueReviews.length, "review")} overdue.` : "",
+    reviews.length > overdueReviews.length ? `${plural(reviews.length - overdueReviews.length, "review")} due in the next 30 days.` : "",
+    readers.length ? `${plural(readers.length, "person", "people")} still to read something${behind.length ? `, ${behind.length} overdue` : ""}.` : "",
+  ]);
+  const reviewFinding = (review: (typeof reviews)[number], extra = ""): Finding => ({ title: `${review.reference} ${review.title}`, detail: `${review.state === "overdue" ? `Review was due ${calendar(review.nextReviewOn)}` : `Review due ${calendar(review.nextReviewOn)}`}${review.ownerName ? ` · owner ${review.ownerName}` : " · no owner"}.${extra}`, brief: `${review.reference}: review ${review.state === "overdue" ? "overdue" : `due ${calendar(review.nextReviewOn)}`}`, page: "documents", tone: review.state === "overdue" ? "warning" : "info" });
+  const readerFinding = (reader: (typeof readers)[number]): Finding => {
+    const late = reader.documents.filter((document) => document.state === "overdue");
+    return { title: reader.name, detail: `${plural(reader.documents.length, "document")} to read${late.length ? `, ${late.length} overdue` : ""}: ${reader.documents.slice(0, 4).map((document) => document.reference).join(", ")}${reader.documents.length > 4 ? " and more" : ""}.`, brief: `${reader.name}: ${plural(reader.documents.length, "document")} to read`, page: "documents", tone: late.length ? "warning" : "info" };
+  };
+  if (bot.mode !== "act") return { status: "ok", summary: counts, findings: [...reviews.map((review) => reviewFinding(review)), ...[...readers].sort((a, b) => Number(b.documents.some((d) => d.state === "overdue")) - Number(a.documents.some((d) => d.state === "overdue"))).slice(0, 12).map(readerFinding)] };
+
+  const findings: Finding[] = [];
+  let tasks = 0, emails = 0, needs = 0;
+  // Reviews: one open task per document, to its owner.
+  const open = await documents.openReviewTasks(bot.organisationId);
+  for (const review of reviews) {
+    const existing = open.get(review.reference);
+    if (existing) {
+      const age = Math.floor((Date.now() - new Date(existing.createdAt).getTime()) / DAY);
+      if (age >= REVIEW_STALE_DAYS && review.state === "overdue") { needs += 1; findings.push(reviewFinding(review, ` The review task has been open ${plural(age, "day")}${existing.assignee ? ` with ${existing.assignee}` : ""}: check in with them.`)); }
+      continue;
+    }
+    const dueOn = review.state === "overdue" ? isoDay(new Date(Date.now() + 3 * DAY)) : review.nextReviewOn;
+    await documents.addTask(bot.organisationId, { title: reviewTaskTitle(review.reference, review.title), dueOn, assigneeId: review.ownerId ?? bot.createdBy, createdBy: bot.createdBy, createdByName: bot.name,
+      notes: `${bot.name} found that ${review.reference} ${review.title} ${review.state === "overdue" ? `was due for review on ${calendar(review.nextReviewOn)}` : `is due for review on ${calendar(review.nextReviewOn)}`}. Read it through: if it is still right, open Policies and press "Mark as reviewed". If it needs changes, upload the new version and publish it.` });
+    tasks += 1;
+    findings.push({ ...reviewFinding(review, ` Review task added${review.ownerName ? ` for ${review.ownerName}` : ""}, due ${calendar(dueOn)}.`), brief: `${review.reference}: review task added`, tone: "done" });
+  }
+  // Reading: one email a week per person, for documents overdue or due soon, three times at most per version.
+  const chase = readers.map((reader) => ({ reader, documents: reader.documents.filter((document) => document.state === "overdue" || new Date(document.dueAt).getTime() - Date.now() <= READ_CHASE_DAYS * DAY) })).filter((item) => item.documents.length);
+  const versionIds = [...new Set(chase.flatMap((item) => item.documents.map((document) => document.versionId)))];
+  const history = new Map(await Promise.all(versionIds.map(async (versionId) => [versionId, await bots.actions(bot.organisationId, `policy_reminder:${versionId}`, chase.map((item) => item.reader.userId))] as const)));
+  const handOver: string[] = [];
+  if (chase.length && !emailReady) { needs += 1; findings.push({ title: "Reminders not sent", detail: `Email is not set up, so ${plural(chase.length, "person", "people")} with documents overdue or due soon could not be reminded. Ask them in person or set up email.`, brief: `${plural(chase.length, "person", "people")} to remind, but email is not set up`, page: "documents", tone: "warning" }); }
+  for (const { reader, documents: due } of emailReady ? chase : []) {
+    const sendable = due.filter((document) => {
+      const past = history.get(document.versionId)?.get(reader.userId);
+      if (past && past.count >= MAX_REMINDERS) { if (document.state === "overdue") handOver.push(`${reader.name} (${document.reference})`); return false; }
+      return !past || Date.now() - new Date(past.lastAt).getTime() >= REMINDER_GAP_DAYS * DAY;
+    });
+    if (!sendable.length) continue;
+    const round = Math.max(...sendable.map((document) => (history.get(document.versionId)?.get(reader.userId)?.count ?? 0) + 1));
+    const outcome = await send(documentsToReadEmail({ to: reader.email, firstName: reader.firstName, organisation: organisation.name, kind: "reminder", botName: bot.name, reminder: round, replyTo: organisation.contactEmail,
+      documents: sendable.map((document) => ({ reference: document.reference, title: document.title, due: day.format(new Date(document.dueAt)), overdue: document.state === "overdue" })) }));
+    if (outcome.status !== "sent") { needs += 1; findings.push({ title: reader.name, detail: `The reminder about ${sendable.map((document) => document.reference).join(", ")} could not be sent. Ask them in person.`, brief: `${reader.name}: reminder could not be sent`, page: "documents", tone: "warning" }); continue; }
+    for (const document of sendable) await bots.recordAction(bot.organisationId, `policy_reminder:${document.versionId}`, reader.userId);
+    emails += 1;
+    findings.push({ title: reader.name, detail: `Reminded about ${sendable.map((document) => document.reference).join(", ")} (reminder ${round} of ${MAX_REMINDERS}).`, brief: `${reader.name}: reminder ${round} sent`, page: "documents", tone: "done" });
+  }
+  if (handOver.length) { needs += 1; findings.push({ title: "Still not read after 3 reminders", detail: `${handOver.slice(0, 8).join(", ")}${handOver.length > 8 ? ` and ${handOver.length - 8} more` : ""}. Talk to them, or sit down and go through it together.`, brief: `${plural(handOver.length, "overdue document")} still unread after 3 reminders`, page: "documents", tone: "warning" }); }
+  return { status: "ok", summary: sentences([counts, tasks ? `Added ${plural(tasks, "review task")} to the planner.` : "", emails ? `Sent ${plural(emails, "reminder")}.` : "", needs ? `${needs} ${needs === 1 ? "thing needs" : "things need"} you.` : "", !tasks && !emails && !needs ? "Tasks and reminders are already in hand." : ""]), findings };
+}
+
 export async function runBot(dependencies: Dependencies, bot: Bot, options: RunOptions = {}): Promise<BotResult> {
-  const work = { shift_filler: fillOpenShifts, timesheet_chaser: chaseTimesheets, invoice_run: runInvoices, overdue_followup: followUpOverdue, note_checker: checkNotes, news_watch: watchNews, roster_builder: buildRoster, lead_triage: chaseLeads, budget_watch: watchBudgets, custom: runPrompt }[bot.kind];
+  const work = { shift_filler: fillOpenShifts, timesheet_chaser: chaseTimesheets, invoice_run: runInvoices, overdue_followup: followUpOverdue, note_checker: checkNotes, news_watch: watchNews, roster_builder: buildRoster, lead_triage: chaseLeads, budget_watch: watchBudgets, policy_watch: keepPolicies, custom: runPrompt }[bot.kind];
   const feature: AiFeature = bot.kind === "news_watch" ? "news" : bot.kind === "lead_triage" ? "leads" : "bots";
   const scope = { organisationId: bot.organisationId, feature, botId: bot.id, runId: randomUUID() };
   // Bots that need AI to do anything stop politely when the business has paused AI or used its credits.

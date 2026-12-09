@@ -15,19 +15,20 @@ import { refreshCache } from "../trash/shared.js";
 import { rosterFor } from "../roster/shared.js";
 import { leadsFor } from "../leads/shared.js";
 import { budgetsFor } from "../budgets/shared.js";
+import { documentsFor } from "../documents/shared.js";
 import { runBot, type BotResult, type RunOptions } from "./run.js";
 import { botEvents, createBotStore, type Bot, type BotEventKey, type BotKind, type BotRun, type BotStore, type BotTrigger, type OfferAnswer } from "./store.js";
 import { usageFor } from "../ai-usage/shared.js";
 
 /** What each ready-made bot is called on the screen and in emails. */
-export const botRoles: Record<BotKind, string> = { shift_filler: "Open shift filler", timesheet_chaser: "Timesheet chaser", invoice_run: "Invoice run", overdue_followup: "Overdue follow-up", note_checker: "Shift note checker", news_watch: "Sector news", roster_builder: "Roster builder", lead_triage: "Lead follow-up", budget_watch: "Plan budget watch", custom: "Your bot" };
+export const botRoles: Record<BotKind, string> = { shift_filler: "Open shift filler", timesheet_chaser: "Timesheet chaser", invoice_run: "Invoice run", overdue_followup: "Overdue follow-up", note_checker: "Shift note checker", news_watch: "Sector news", roster_builder: "Roster builder", lead_triage: "Lead follow-up", budget_watch: "Plan budget watch", policy_watch: "Policy keeper", custom: "Your bot" };
 /** Custom bots call Sage, so a burst of events becomes one run a little later rather than one run each. */
 const EVENT_SETTLE_MS = 90_000;
 const missing = (error: unknown) => ["42P01", "42703"].includes((error as { code?: string }).code ?? "");
 
 export function createBotEngine(app: FastifyInstance, bots: BotStore, finance: FinanceStore) {
   const send = (message: EmailMessage): Promise<EmailOutcome> => sendEmail(message, app.log);
-  const dependencies = () => ({ usage: usageFor(app), repository: app.repository, finance, bots, roster: rosterFor(app), leads: leadsFor(app), budgets: budgetsFor(app), send, emailReady: emailConfigured(), log: app.log });
+  const dependencies = () => ({ usage: usageFor(app), repository: app.repository, finance, bots, roster: rosterFor(app), leads: leadsFor(app), budgets: budgetsFor(app), documents: documentsFor(app), send, emailReady: emailConfigured(), log: app.log });
   const waiting = new Map<string, NodeJS.Timeout>();
   let isUpdated = false;
   /** Whether the database update that adds the workflows has been applied. Checked until it has, then remembered. */

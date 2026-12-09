@@ -80,7 +80,7 @@ export const aiFeatureKeys = Object.keys(aiFeatures) as [AiFeature, ...AiFeature
  * Ivy's run reads the enquiries waiting; Scout searches and reads the web.
  */
 export const defaultCreditsPerRun: Record<string, number> = {
-  shift_filler: 0, timesheet_chaser: 0, invoice_run: 0, overdue_followup: 0, note_checker: 0, roster_builder: 0, budget_watch: 0,
+  shift_filler: 0, timesheet_chaser: 0, invoice_run: 0, overdue_followup: 0, note_checker: 0, roster_builder: 0, budget_watch: 0, policy_watch: 0,
   news_watch: 40, lead_triage: 6, custom: 8,
 };
 /** How often each schedule runs in an average month. */

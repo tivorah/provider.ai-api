@@ -23,5 +23,7 @@ export const employees = pgTable("employees", {
   id: uuid("id").primaryKey().defaultRandom(), organisationId: uuid("organisation_id").notNull().references(() => organisations.id, { onDelete: "cascade" }),
   candidateId: uuid("candidate_id").references(() => candidates.id, { onDelete: "set null" }), firstName: text("first_name").notNull(), lastName: text("last_name").notNull(),
   email: text("email").notNull(), phone: text("phone"), jobTitle: text("job_title").notNull(), employmentType: text("employment_type").notNull(),
-  status: employmentStatusEnum("status").notNull().default("onboarding"), startDate: timestamp("start_date", { withTimezone: true }), ...timestamps
+  status: employmentStatusEnum("status").notNull().default("onboarding"), startDate: timestamp("start_date", { withTimezone: true }),
+  /** The sign-in this record belongs to (0044). Not set yet: the worker is matched on the record's email. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }), ...timestamps
 }, (table) => [uniqueIndex("employees_org_email_unique").on(table.organisationId, table.email), index("employees_org_status_idx").on(table.organisationId, table.status), index("employees_org_created_idx").on(table.organisationId, table.createdAt.desc())]);

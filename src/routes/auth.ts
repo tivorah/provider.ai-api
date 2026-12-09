@@ -358,6 +358,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
   const codeUnavailable = (reply: FastifyReply) => reply.code(404).send({ error: { code: "CODE_UNAVAILABLE", message: "That code is not right, or it has expired or already been used. Check it, or ask the business for a new one." } });
   const accessUnavailable = (reply: FastifyReply) => reply.code(503).send({ error: { code: "FEATURE_UNAVAILABLE", message: "Access codes need the latest database update. Ask the business to apply it." } });
   const refused = (reply: FastifyReply, error: unknown) => { if (error instanceof AccessRefusal) return reply.code(error.status).send({ error: { code: error.code, message: error.message } }); throw error; };
+  /** Someone typed a worker's own link code where business codes go: say where it belongs. */
+  const ownLinkCode = (reply: FastifyReply) => reply.code(409).send({ error: { code: "WORKER_LINK_CODE", message: "That is a worker's link code. Give it to the business: they enter it in Workforce → Add a worker by code, and the business is added to your sign-in once they confirm." } });
   /** A worker code is recorded against their Workforce record; a link code against the code itself (it names no one on Workforce). */
   const auditJoined = (request: FastifyRequest, joined: Redeemed, actorUserId: string, metadata: Record<string, unknown>) => app.repository.appendAudit(joined.kind === "member"
     ? { organisationId: joined.organisationId, actorUserId, action: "business_link.joined", entityType: "access_code", entityId: joined.codeId, requestId: request.id, ipAddress: request.ip, metadata: { ...metadata, joined: joined.joined, reactivated: joined.reactivated } }
@@ -379,7 +381,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (!store) return accessUnavailable(reply);
     if (!parsed.success || !looksLikeCode(parsed.data.code)) return codeUnavailable(reply);
     const found = await store.lookup(parsed.data.code).catch(() => undefined);
-    if (!found) return codeUnavailable(reply);
+    if (!found) return (await store.isWorkerLinkCode(parsed.data.code)) ? ownLinkCode(reply) : codeUnavailable(reply);
     return { data: { kind: found.kind, roleName: found.roleName, organisationName: found.organisationName, firstName: found.firstName, lastName: found.lastName, email: maskEmail(found.email), accountExists: found.accountExists, expiresAt: found.expiresAt } };
   });
 
@@ -429,7 +431,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const joined = await store.redeem(parsed.data.code, { id: user.id, email: user.email });
-      await auditJoined(request, joined, user.id, { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked, app: parsed.data.mobile });
+      await auditJoined(request, joined, user.id, { newSignIn: false, joined: joined.joined, signInEmailDiffers: joined.relinked, app: parsed.data.mobile });
       return await opened(reply, user.id, joined.organisationId, parsed.data.mobile, authResponse, token);
     } catch (error) {
       // Nothing changed, so the session that was just opened is closed again.
@@ -447,10 +449,13 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const principal = request.principal!;
     try {
       const joined = await store.redeem(parsed.data.code, { id: principal.id, email: principal.email });
-      await auditJoined(request, joined, principal.id, { newSignIn: false, joined: joined.joined, emailUpdated: joined.relinked });
+      await auditJoined(request, joined, principal.id, { newSignIn: false, joined: joined.joined, signInEmailDiffers: joined.relinked });
       const context = await app.repository.getPrincipal(principal.id, joined.organisationId);
       reply.header("set-cookie", workspaceCookie(joined.organisationId));
       return { data: { ...buildPrincipal(context!.user, context!.organisation, context!.membership), alreadyMember: !joined.joined && !joined.reactivated } };
-    } catch (error) { return refused(reply, error); }
+    } catch (error) {
+      if (error instanceof AccessRefusal && error.code === "CODE_UNAVAILABLE" && (await store.isWorkerLinkCode(parsed.data.code))) return ownLinkCode(reply);
+      return refused(reply, error);
+    }
   });
 };

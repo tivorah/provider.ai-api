@@ -120,7 +120,7 @@ export function createIncidentStore(databaseUrl: string) {
     /** The participant and shift a report can be about, checked against what this person may see. */
     async shiftFor(organisationId: string, shiftId: string, workerEmail?: string) {
       const [row] = workerEmail
-        ? await sql`select s.id, s.participant_id, s.starts_at from shifts s join employees e on e.id = s.employee_id where s.organisation_id = ${organisationId} and s.id = ${shiftId} and lower(e.email) = lower(${workerEmail})`
+        ? await sql`select s.id, s.participant_id, s.starts_at from shifts s join employees e on e.id = s.employee_id where s.organisation_id = ${organisationId} and s.id = ${shiftId} and employee_sign_in_email(e.user_id, e.email) = lower(${workerEmail})`
         : await sql`select s.id, s.participant_id, s.starts_at from shifts s where s.organisation_id = ${organisationId} and s.id = ${shiftId}`;
       return row ? { id: row.id as string, participantId: row.participant_id as string, startsAt: iso(row.starts_at)! } : undefined;
     },
@@ -133,7 +133,7 @@ export function createIncidentStore(databaseUrl: string) {
       const shifts = await sql`select s.id, s.starts_at, s.ends_at, s.status, s.participant_id, p.first_name as p_first, p.last_name as p_last, e.first_name as e_first, e.last_name as e_last
         from shifts s join participants p on p.id = s.participant_id left join employees e on e.id = s.employee_id
         where s.organisation_id = ${organisationId} and s.status <> 'cancelled' and s.starts_at <= now() + interval '1 hour' and s.starts_at >= now() - interval '14 days'
-          ${scope.workerEmail ? sql`and lower(e.email) = lower(${scope.workerEmail})` : sql``}
+          ${scope.workerEmail ? sql`and employee_sign_in_email(e.user_id, e.email) = lower(${scope.workerEmail})` : sql``}
         order by s.starts_at desc limit 200`;
       const participants = scope.allParticipants
         ? await sql`select id, first_name, last_name from participants where organisation_id = ${organisationId} and status <> 'exited' order by first_name, last_name limit 1000`
