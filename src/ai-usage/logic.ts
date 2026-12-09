@@ -109,7 +109,7 @@ export const defaultFeatures = (): Record<AiFeature, FeatureRule> => Object.from
 export const defaultSettings = (): AiSettings => ({ plan: "trial", hardStop: true, monthlyCap: null, features: defaultFeatures(), sageDailyPerPerson: null, botLimits: {}, autoTopUp: false, autoTopUpPack: "small", alertEmails: true });
 export const allowanceFor = (plan: PlanKey) => plans[plan]?.credits ?? plans.trial.credits;
 
-export interface GateFacts { monthUsed: number; featureUsed: number; personToday?: number; botMonth?: number; topUpsLeft: number }
+export interface GateFacts { monthUsed: number; featureUsed: number; personToday?: number; botMonth?: number; topUpsLeft: number; /** The plan's credits this month, when billing sets it. */ allowance?: number }
 export type GateReason = "feature_off" | "feature_limit" | "person_limit" | "bot_limit" | "monthly_cap" | "used_up";
 export type GateResult = { ok: true } | { ok: false; reason: GateReason; message: string };
 const label = (feature: AiFeature) => aiFeatures[feature].label;
@@ -122,7 +122,7 @@ export function decide(settings: AiSettings, feature: AiFeature, facts: GateFact
   const botLimit = who.botId ? settings.botLimits[who.botId] : undefined;
   if (botLimit !== undefined && (facts.botMonth ?? 0) >= botLimit) return { ok: false, reason: "bot_limit", message: `This bot has used its ${botLimit.toLocaleString("en-AU")} AI credits for this month.` };
   if (settings.monthlyCap !== null && facts.monthUsed >= settings.monthlyCap) return { ok: false, reason: "monthly_cap", message: "Your business has reached the monthly limit it set for AI credits." };
-  const left = Math.max(0, allowanceFor(settings.plan) - facts.monthUsed) + facts.topUpsLeft;
+  const left = Math.max(0, (facts.allowance ?? allowanceFor(settings.plan)) - facts.monthUsed) + facts.topUpsLeft;
   if (settings.hardStop && left <= 0) return { ok: false, reason: "used_up", message: "Your AI credits for this month are used up. AI features are paused until they reset, or until more credits are added." };
   return { ok: true };
 }

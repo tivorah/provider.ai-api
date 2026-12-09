@@ -27,6 +27,7 @@ export function usageFor(app: FastifyInstance): UsageService {
       send: (message) => sendEmail(message, app.log),
       audit: (entry) => app.repository.appendAudit({ organisationId: entry.organisationId, actorUserId: entry.actorUserId, action: entry.action, entityType: "organisation", entityId: entry.organisationId, metadata: entry.metadata }),
       log: app.log,
+      plan: async (organisationId) => (await import("../billing/shared.js")).billingFor(app)?.credits(organisationId),
     });
     services.set(key, service);
     if (live) {

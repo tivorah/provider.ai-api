@@ -10,6 +10,7 @@ import { aiFeatureKeys, packIds } from "../ai-usage/config.js";
 import { usageFor } from "../ai-usage/shared.js";
 import { AiUsageUpdateNeeded } from "../ai-usage/store.js";
 import { verifyStripeSignature, StripeError } from "../ai-usage/stripe.js";
+import { billingFor } from "../billing/shared.js";
 
 const limit = z.number().int().min(0).max(1_000_000).nullable();
 const settingsSchema = z.object({
@@ -103,6 +104,9 @@ export const aiUsageRoutes: FastifyPluginAsync = async (app) => {
       let event: Parameters<typeof usage.webhook>[0];
       try { event = JSON.parse(raw); } catch { return reply.code(400).send({ error: { code: "BAD_JSON", message: "Not JSON" } }); }
       try {
+        // Subscriptions first; anything that isn't about them is AI credits.
+        const billed = await billingFor(app)?.webhook(event as never);
+        if (billed) { request.log.info({ type: event.type, outcome: billed }, "Stripe webhook"); return { received: true, outcome: billed }; }
         const outcome = await usage.webhook(event);
         request.log.info({ type: event.type, outcome }, "Stripe webhook");
         return { received: true, outcome };

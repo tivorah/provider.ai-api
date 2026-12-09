@@ -23,6 +23,8 @@ export interface UsageDependencies {
   send(message: EmailMessage): Promise<EmailOutcome>;
   audit(entry: { organisationId: string; actorUserId?: string; action: string; metadata: Record<string, unknown> }): Promise<void>;
   log: { warn(details: object, text: string): void; error(details: object, text: string): void };
+  /** The subscription's AI credits this month (per staff member on the plan); without it, the AI settings' plan decides. */
+  plan?(organisationId: string): Promise<{ credits: number; name: string } | undefined>;
   now?: () => Date;
 }
 
@@ -45,18 +47,18 @@ export function createUsageService(deps: UsageDependencies) {
   const now = () => deps.now?.() ?? new Date();
 
   async function facts(organisationId: string, at = now()) {
-    const [settings, organisation, purchases] = await Promise.all([store.settings(organisationId), store.organisation(organisationId), store.topUps(organisationId)]);
+    const [settings, organisation, purchases, billed] = await Promise.all([store.settings(organisationId), store.organisation(organisationId), store.topUps(organisationId), deps.plan?.(organisationId).catch(() => undefined)]);
     const month = monthOf(at, organisation.timeZone);
-    return { settings, organisation, purchases, month, allowance: allowanceFor(settings.plan), topUpsLeft: topUpsLeft(purchases, at) };
+    return { settings, organisation, purchases, month, allowance: billed?.credits ?? allowanceFor(settings.plan), planName: billed?.name ?? plans[settings.plan].name, topUpsLeft: topUpsLeft(purchases, at) };
   }
 
   /** Whether an AI call for this business, feature, person and bot may go ahead now. */
   async function check(scope: AiScope): Promise<GateResult> {
     if (!(await store.ready())) return { ok: true };
     const at = now();
-    const { settings, month, topUpsLeft: left } = await facts(scope.organisationId, at);
+    const { settings, month, allowance, topUpsLeft: left } = await facts(scope.organisationId, at);
     const totals = await store.totals(scope.organisationId, { monthStart: month.start, dayStart: month.dayStart, feature: scope.feature, userId: scope.userId, botId: scope.botId });
-    return decide(settings, scope.feature, { ...totals, topUpsLeft: left }, { person: Boolean(scope.userId), botId: scope.botId });
+    return decide(settings, scope.feature, { ...totals, topUpsLeft: left, allowance }, { person: Boolean(scope.userId), botId: scope.botId });
   }
 
   async function record(scope: AiScope, usage: TokenUsage, model: string) {
@@ -120,7 +122,7 @@ export function createUsageService(deps: UsageDependencies) {
   /** Everything the AI credits screen shows. People's and bots' names are resolved here; nothing about content is. */
   async function overview(organisationId: string, options: { canManage: boolean }) {
     const at = now();
-    const { settings, organisation, purchases, month, allowance, topUpsLeft: left } = await facts(organisationId, at);
+    const { settings, organisation, purchases, month, allowance, planName, topUpsLeft: left } = await facts(organisationId, at);
     const since = new Date(Math.min(month.start.getTime(), at.getTime() - 60 * 86_400_000));
     const [events, bots, members] = await Promise.all([store.events(organisationId, since), deps.bots(organisationId).catch(() => []), deps.members(organisationId).catch(() => [])]);
     const thisMonth = events.filter((event) => new Date(event.at) >= month.start);
@@ -180,7 +182,7 @@ export function createUsageService(deps: UsageDependencies) {
     const percent = allowance > 0 ? Math.round((used / allowance) * 1000) / 10 : 0;
     const status = planLeft <= 0 && left <= 0 ? "used_up" : percent >= 75 ? "low" : "ok";
     return {
-      plan: { key: settings.plan, name: plans[settings.plan].name, credits: allowance },
+      plan: { key: settings.plan, name: planName, credits: allowance },
       month: { key: month.key, startsAt: month.start.toISOString(), resetsAt: month.end.toISOString(), resetsOn: localDate(month.end, organisation.timeZone), daysLeft: Math.max(0, Math.ceil(month.remainingDays)) },
       used, over, planLeft, topUpsLeft: left, available: round2(planLeft + left), percent, status,
       hardStop: settings.hardStop, monthlyCap: settings.monthlyCap,
@@ -196,13 +198,13 @@ export function createUsageService(deps: UsageDependencies) {
   /** The small version, for the dashboard card, the phone and the bell. */
   async function brief(organisationId: string, options: { forecast?: boolean } = { forecast: true }) {
     const at = now();
-    const { settings, month, allowance, topUpsLeft: left, organisation: { timeZone } } = await facts(organisationId, at);
+    const { settings, month, allowance, planName, topUpsLeft: left, organisation: { timeZone } } = await facts(organisationId, at);
     const used = await store.monthUsed(organisationId, month.start);
     const full = options.forecast ? await overview(organisationId, { canManage: false }).catch(() => undefined) : undefined;
     const planLeft = Math.max(0, round2(allowance - used));
     const percent = allowance > 0 ? Math.round((used / allowance) * 1000) / 10 : 0;
     return {
-      plan: { key: settings.plan, name: plans[settings.plan].name, credits: allowance }, used: round2(used), planLeft, topUpsLeft: left, available: round2(planLeft + left), percent,
+      plan: { key: settings.plan, name: planName, credits: allowance }, used: round2(used), planLeft, topUpsLeft: left, available: round2(planLeft + left), percent,
       status: planLeft <= 0 && left <= 0 ? "used_up" : percent >= 75 ? "low" : "ok", hardStop: settings.hardStop,
       month: { key: month.key, resetsAt: month.end.toISOString(), resetsOn: localDate(month.end, timeZone), daysLeft: Math.max(0, Math.ceil(month.remainingDays)) },
       forecast: full?.forecast,

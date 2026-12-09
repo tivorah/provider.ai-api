@@ -3,6 +3,8 @@
  * (paused until switched on) and can add its own, written as a prompt. Managing bots is for people who
  * administer the organisation; everyone signed in can see which bots are working and read the news read-up.
  */
+import { billingFor } from "../billing/shared.js";
+import { botAllowed } from "../billing/logic.js";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { z } from "zod";
 import { can, requirePermission } from "../auth/permissions.js";
@@ -20,6 +22,11 @@ const settings = { name, persona, schedule: z.enum(botSchedules), runHour: z.coe
 const masked = (email: string) => email.replace(/^(.).*(@.*)$/, "$1•••$2");
 
 export const botRoutes: FastifyPluginAsync = async (app) => {
+  /** Whether the business's plan lets this bot be switched on or run (none of this applies without billing). */
+  const botPlanRefusal = async (organisationId: string, bot: { kind: string }, customCount: number) => {
+    const found = await billingFor(app)?.current(organisationId).catch(() => undefined);
+    return found ? botAllowed(found.standing, bot, customCount) : undefined;
+  };
   const engine = engineFor(app);
   const bots = engine?.bots;
   engine?.start();
@@ -69,7 +76,10 @@ export const botRoutes: FastifyPluginAsync = async (app) => {
     const parsed = z.object({ ...settings, prompt: z.string().trim().min(10, "Describe what the bot should do, in a sentence or two").max(2000), events: events.optional() }).strict().safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: { code: "VALIDATION_FAILED", message: "Check the bot’s name and what it should do", fields: parsed.error.flatten().fieldErrors } });
     const organisationId = request.principal!.organisation.id;
-    if ((await bots.list(organisationId)).filter((bot) => bot.kind === "custom").length >= 20) return reply.code(409).send({ error: { code: "LIMIT_REACHED", message: "An organisation can have up to 20 custom bots" } });
+    const customCount = (await bots.list(organisationId)).filter((bot) => bot.kind === "custom").length;
+    if (customCount >= 20) return reply.code(409).send({ error: { code: "LIMIT_REACHED", message: "An organisation can have up to 20 custom bots" } });
+    const planRefusal = await botPlanRefusal(organisationId, { kind: "custom" }, customCount);
+    if (planRefusal) return reply.code(planRefusal.status).send({ error: { code: planRefusal.code, message: planRefusal.message, needs: planRefusal.needs } });
     const { events: chosen, ...input } = parsed.data;
     try {
       let bot = await bots.create(organisationId, request.principal!.id, input);
@@ -90,6 +100,11 @@ export const botRoutes: FastifyPluginAsync = async (app) => {
     // The news bot and custom bots only report; every other ready-made bot has a safe part it can do by itself.
     if (body.data.mode === "act" && ["news_watch", "custom"].includes(current.kind)) return reply.code(409).send({ error: { code: "MODE_NOT_AVAILABLE", message: "This bot reports what it finds; it has nothing to do on its own" } });
     if (body.data.events?.some((key) => !eventsFor[current.kind].allowed.includes(key))) return reply.code(409).send({ error: { code: "TRIGGER_NOT_AVAILABLE", message: "This bot cannot be started by that" } });
+    if (body.data.enabled && !current.enabled) {
+      const others = (await bots.list(organisationId)).filter((bot) => bot.kind === "custom" && bot.enabled && bot.id !== current.id).length;
+      const planRefusal = await botPlanRefusal(organisationId, current, others);
+      if (planRefusal) return reply.code(planRefusal.status).send({ error: { code: planRefusal.code, message: planRefusal.message, needs: planRefusal.needs } });
+    }
     try {
       // Acting needs someone to act as: whoever switches it on stands behind the bot if nobody active does.
       if (body.data.mode === "act" || body.data.enabled) await bots.sponsor(organisationId, params.data.botId, request.principal!.id);
@@ -117,6 +132,9 @@ export const botRoutes: FastifyPluginAsync = async (app) => {
     const params = z.object({ botId: id }).safeParse(request.params);
     const bot = params.success ? await bots.get(request.principal!.organisation.id, params.data.botId) : undefined;
     if (!bot) return notFound(reply);
+    const others = (await bots.list(bot.organisationId)).filter((item) => item.kind === "custom" && item.enabled && item.id !== bot.id).length;
+    const planRefusal = await botPlanRefusal(bot.organisationId, bot, others);
+    if (planRefusal) return reply.code(planRefusal.status).send({ error: { code: planRefusal.code, message: planRefusal.message, needs: planRefusal.needs } });
     return { data: await engine.execute(bot, "manual") };
   });
 

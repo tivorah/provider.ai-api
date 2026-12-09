@@ -25,7 +25,7 @@ export const STRIPE_API_VERSION = "2026-09-30.endive";
 /** Tags our Checkout pages in the Stripe dashboard so this flow can be told apart from others later. */
 const CHECKOUT_TAG = "provider-ai-credits-qhzwmtbk";
 
-async function call<T>(method: "GET" | "POST", path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<T> {
+export async function stripeCall<T>(method: "GET" | "POST", path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<T> {
   const response = await fetch(`https://api.stripe.com/v1${path}`, {
     method,
     headers: { authorization: `Bearer ${process.env.STRIPE_SECRET_KEY!.trim()}`, "stripe-version": STRIPE_API_VERSION, ...(body ? { "content-type": "application/x-www-form-urlencoded" } : {}), ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
@@ -40,7 +40,7 @@ async function call<T>(method: "GET" | "POST", path: string, body?: Record<strin
 export interface CheckoutInput { organisationId: string; pack: string; credits: number; priceAud: number; userId: string; email?: string; customerId?: string; successUrl: string; cancelUrl: string }
 /** A Stripe Checkout page for one pack. The card is saved for automatic top-ups when the buyer agrees on that page. */
 export function createCheckout(input: CheckoutInput) {
-  return call<{ id: string; url: string }>("POST", "/checkout/sessions", {
+  return stripeCall<{ id: string; url: string }>("POST", "/checkout/sessions", {
     mode: "payment", integration_identifier: CHECKOUT_TAG, success_url: input.successUrl, cancel_url: input.cancelUrl, client_reference_id: input.organisationId,
     ...(input.customerId ? { customer: input.customerId } : { customer_creation: "always", customer_email: input.email }),
     line_items: { 0: { quantity: 1, price_data: { currency: "aud", unit_amount: Math.round(input.priceAud * 100), tax_behavior: "inclusive", product_data: { name: `${input.credits.toLocaleString("en-AU")} AI credits`, description: "Used after your plan's monthly credits. Valid for 12 months." } } } },
@@ -50,12 +50,12 @@ export function createCheckout(input: CheckoutInput) {
 }
 /** Charges the saved card for an automatic top-up. Credits arrive with the payment_intent.succeeded webhook. */
 export function chargeSavedCard(input: { organisationId: string; pack: string; priceAud: number; customerId: string; paymentMethodId: string; key: string }) {
-  return call<{ id: string; status: string }>("POST", "/payment_intents", {
+  return stripeCall<{ id: string; status: string }>("POST", "/payment_intents", {
     amount: Math.round(input.priceAud * 100), currency: "aud", customer: input.customerId, payment_method: input.paymentMethodId, off_session: "true", confirm: "true",
     description: "Automatic AI credits top-up", metadata: { organisation_id: input.organisationId, pack: input.pack, kind: "ai_credits", source: "auto" },
   }, input.key);
 }
-export const retrievePaymentIntent = (id: string) => call<{ id: string; payment_method?: string; customer?: string }>("GET", `/payment_intents/${encodeURIComponent(id)}`);
+export const retrievePaymentIntent = (id: string) => stripeCall<{ id: string; payment_method?: string; customer?: string }>("GET", `/payment_intents/${encodeURIComponent(id)}`);
 
 /**
  * Checks a webhook's Stripe-Signature header: "t=<time>,v1=<hex>" where v1 is HMAC-SHA256 of "<time>.<raw body>".

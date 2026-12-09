@@ -54,7 +54,20 @@ export function createBotEngine(app: FastifyInstance, bots: BotStore, finance: F
    * Run one bot now and keep the result. Never throws: a failure is recorded as a failed run.
    * A run that an event started and that found nothing leaves no trace, so the history stays readable.
    */
+  async function planAllows(bot: Bot) {
+    const { billingFor } = await import("../billing/shared.js");
+    const { botAllowed } = await import("../billing/logic.js");
+    const found = await billingFor(app)?.current(bot.organisationId).catch(() => undefined);
+    if (!found) return true;
+    // Custom bots count in the order they were made: the earliest ones within the plan's number keep running.
+    const custom = bot.kind === "custom" ? (await bots.list(bot.organisationId)).filter((item) => item.kind === "custom" && item.enabled) : [];
+    const position = custom.findIndex((item) => item.id === bot.id);
+    return !botAllowed(found.standing, bot, Math.max(0, position));
+  }
+
   async function execute(bot: Bot, trigger: BotTrigger, options: RunOptions = {}): Promise<BotRun | undefined> {
+    // Scheduled and event runs follow the plan: a bot the plan doesn't include (or a lapsed business's bots) waits.
+    if (trigger !== "manual" && !(await planAllows(bot))) return undefined;
     const startedAt = new Date();
     const result = await runBot(dependencies(), bot, options);
     if (trigger === "event" && bot.kind !== "custom" && result.status === "ok" && !result.findings.length) return undefined;

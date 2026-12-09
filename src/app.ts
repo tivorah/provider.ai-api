@@ -7,6 +7,8 @@ import { createProviderAuth } from "./auth/better-auth.js";
 import type { Repository } from "./repositories/index.js";
 import { createRepository } from "./repositories/index.js";
 import { authRoutes } from "./routes/auth.js";
+import { billingRoutes } from "./routes/billing.js";
+import { addPlanCheck } from "./billing/shared.js";
 import { aiUsageRoutes } from "./routes/ai-usage.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { recruitmentRoutes } from "./routes/recruitment.js";
@@ -102,6 +104,7 @@ export function buildApp(options: BuildOptions = {}) {
 
   app.get("/health", async () => ({ status: "ok", service: "vivaworkbench-api" }));
   app.register(async (api) => {
+    addPlanCheck(api);
     api.register(authRoutes, { prefix: "/auth" });
     api.register(dashboardRoutes);
     api.register(recruitmentRoutes);
@@ -135,6 +138,7 @@ export function buildApp(options: BuildOptions = {}) {
     api.register(jobFeedRoutes);
     api.register(notificationRoutes);
     api.register(aiUsageRoutes);
+    api.register(billingRoutes);
     api.register(homeRoutes);
     api.register(budgetRoutes);
     api.register(documentRoutes);

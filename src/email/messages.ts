@@ -323,3 +323,28 @@ export function memberClosedSignInEmail(input: { to: string[]; organisation: str
     button: { label: input.upcoming ? "Open the roster" : "Open Workforce", url: webUrl(input.upcoming ? "/#/roster" : "/#/people") },
   };
 }
+
+/** The free trial ends soon (or has ended), to a business's owners. */
+export function trialEndingEmail(input: { to: string[]; organisation: string; daysLeft: number }): EmailMessage {
+  const ended = input.daysLeft <= 0;
+  const when = input.daysLeft === 1 ? "tomorrow" : `in ${input.daysLeft} days`;
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: ended ? `Your VivaWorkbench trial has ended · ${input.organisation}` : `Your VivaWorkbench trial ends ${when}`,
+    eyebrow: "Billing", heading: ended ? "Your free trial has ended" : `Your free trial ends ${when}`,
+    paragraphs: ended
+      ? [`${input.organisation} no longer has a plan, so new work can't be added. Every record is still there to read and export, and shifts already booked can still be clocked in, clocked out and noted.`, "Choose a plan to carry on where you left off."]
+      : [`Choose a plan for ${input.organisation} to keep everything working. You pay per staff member a month, with unlimited participants, and your card isn't charged until the trial ends.`, "If you don't choose one, your records stay readable but new work can't be added."],
+    button: { label: "Choose a plan", url: webUrl("/#/settings?tab=billing") },
+  };
+}
+/** A subscription payment failed, to a business's owners. */
+export function paymentFailedEmail(input: { to: string[]; organisation: string }): EmailMessage {
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `Payment failed for ${input.organisation}`,
+    eyebrow: "Billing", heading: "We couldn't take this month's payment",
+    paragraphs: [`The card on file for ${input.organisation} was declined. Everything keeps working while we try again over the next few days.`, "Update the card in Settings › Billing so nothing is interrupted."],
+    button: { label: "Update payment details", url: webUrl("/#/settings?tab=billing") },
+  };
+}
